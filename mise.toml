@@ -1,0 +1,51 @@
+# Single DRY source of truth for KariNoKagi dev, CI, and E2E tooling.
+# Install tools via: mise trust && mise install
+# Run tools via:     mise exec -- <cmd>   or   mise run <task>
+
+[tools]
+go = "1.27.5"
+golangci-lint = "2.16.0"
+"go:golang.org/x/vuln/cmd/govulncheck" = "1.11.0"
+kind = "0.33.0"
+kubectl = "1.38.0"
+shellcheck = "0.12.0"
+syft = "1.58.0"
+cosign = "3.1.7"
+
+[tasks.verify]
+description = "Verify Go module dependencies against go.sum"
+run = "go mod verify"
+
+[tasks.test]
+description = "Run unit tests with race detector and randomized order"
+env = { CGO_ENABLED = "1" }
+run = "go test -race -shuffle=on ./..."
+
+[tasks.lint]
+description = "Run go vet and golangci-lint"
+run = [
+  "go vet ./...",
+  "golangci-lint run ./...",
+]
+
+[tasks.vulncheck]
+description = "Scan Go code and dependencies for known vulnerabilities"
+run = "govulncheck ./..."
+
+[tasks.test-hooks]
+description = "Lint and test multi-harness hook scripts"
+run = [
+  "find deploy/hooks -type f -name '*.sh' -exec shellcheck {} +",
+  "bash deploy/hooks/test_hooks.sh",
+]
+
+[tasks.e2e]
+description = "Run end-to-end tests against a kind Kubernetes cluster"
+env = { CGO_ENABLED = "1" }
+run = "go test -tags=e2e -race -shuffle=on -count=1 -timeout=20m -v ./test/e2e/..."
+
+[tasks.build]
+description = "Build deterministic static karinokagi binary"
+depends = ["verify"]
+env = { CGO_ENABLED = "0" }
+run = 'go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/karinokagi ./cmd/karinokagi'
