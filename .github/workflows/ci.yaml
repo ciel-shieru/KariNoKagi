@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-test:
+    name: Verify, Lint, Vulncheck, Unit & Hook Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from mise.toml
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+
+      - name: Verify Go modules
+        run: |
+          mise exec -- go mod verify
+          mise exec -- go mod tidy -diff
+
+      - name: Run go vet
+        run: mise exec -- go vet ./...
+
+      - name: Run golangci-lint
+        run: mise exec -- golangci-lint run ./...
+
+      - name: Run govulncheck
+        run: mise exec -- govulncheck ./...
+
+      - name: Run unit tests with race detector
+        env:
+          CGO_ENABLED: "1"
+        run: mise exec -- go test -race -shuffle=on -coverprofile=coverage.out ./...
+
+      - name: Lint and test multi-harness hooks
+        run: mise run test-hooks
+
+      - name: Validate Kubernetes base manifests with kustomize
+        run: mise exec -- kubectl kustomize deploy/base >/dev/null
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 14

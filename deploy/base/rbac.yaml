@@ -1,0 +1,107 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: karinokagi
+  namespace: karinokagi
+  labels:
+    app.kubernetes.io/name: karinokagi
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/part-of: karinokagi
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: karinokagi-manager
+  labels:
+    app.kubernetes.io/name: karinokagi
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/part-of: karinokagi
+rules:
+  # Layer 3 caller & :8444 peer identity verification via TokenReview.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  # Read-only Pod and Namespace lookup for UID->pod-id binding, target selector
+  # existence validation, and Pod deletion cleanup. No cluster-wide Secret access.
+  - apiGroups: [""]
+    resources: ["pods", "namespaces"]
+    verbs: ["get", "list", "watch"]
+  # Kubernetes Event recording for reconciler observability.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  # NetworkAccessRequest CRD reconciliation and status updates.
+  - apiGroups: ["karinokagi.jjgadgets.tech"]
+    resources: ["networkaccessrequests"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["karinokagi.jjgadgets.tech"]
+    resources: ["networkaccessrequests/status"]
+    verbs: ["get", "update", "patch"]
+  # Supported NetworkPolicy backends (only one active at runtime via NETWORK_POLICY_KIND).
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["policy.networking.k8s.io"]
+    resources: ["clusternetworkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: karinokagi-manager
+  labels:
+    app.kubernetes.io/name: karinokagi
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/part-of: karinokagi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: karinokagi-manager
+subjects:
+  - kind: ServiceAccount
+    name: karinokagi
+    namespace: karinokagi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: karinokagi-leader-election
+  namespace: karinokagi
+  labels:
+    app.kubernetes.io/name: karinokagi
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/part-of: karinokagi
+rules:
+  # Controller-runtime Lease leader election in KariNoKagi's own namespace.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Namespace-scoped EndpointSlice discovery for headless peer service (karinokagi-peer).
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: karinokagi-leader-election
+  namespace: karinokagi
+  labels:
+    app.kubernetes.io/name: karinokagi
+    app.kubernetes.io/component: controller
+    app.kubernetes.io/part-of: karinokagi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: karinokagi-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: karinokagi
+    namespace: karinokagi

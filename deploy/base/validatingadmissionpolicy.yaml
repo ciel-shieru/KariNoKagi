@@ -1,0 +1,99 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: karinokagi-pod-enrollment-guard
+  labels:
+    app.kubernetes.io/name: karinokagi
+    app.kubernetes.io/component: admission
+    app.kubernetes.io/part-of: karinokagi
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/status", "pods/ephemeralcontainers"]
+  validations:
+    # Rule 1 (CREATE): Enrolled pods may only be created in namespaces labeled
+    # karinokagi.jjgadgets.tech/enabled: "true".
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !(has(object.metadata.labels) &&
+          'karinokagi.jjgadgets.tech/enrolled' in object.metadata.labels &&
+          object.metadata.labels['karinokagi.jjgadgets.tech/enrolled'] == 'true') ||
+        (has(namespaceObject.metadata.labels) &&
+         'karinokagi.jjgadgets.tech/enabled' in namespaceObject.metadata.labels &&
+         namespaceObject.metadata.labels['karinokagi.jjgadgets.tech/enabled'] == 'true')
+      message: "Pods with label karinokagi.jjgadgets.tech/enrolled=true may only be created in namespaces labeled karinokagi.jjgadgets.tech/enabled=true."
+      reason: Forbidden
+
+    # Rule 2 (CREATE): Unenrolled pods (enrolled != "true" or absent) MUST NOT carry
+    # karinokagi.jjgadgets.tech/pod-id, preventing spoofing across objectSelector.
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !has(object.metadata.labels) ||
+        !('karinokagi.jjgadgets.tech/pod-id' in object.metadata.labels) ||
+        ('karinokagi.jjgadgets.tech/enrolled' in object.metadata.labels &&
+         object.metadata.labels['karinokagi.jjgadgets.tech/enrolled'] == 'true')
+      message: "Pods without karinokagi.jjgadgets.tech/enrolled=true must not set label karinokagi.jjgadgets.tech/pod-id."
+      reason: Forbidden
+
+    # Rule 3 (CREATE): Enrolled pods MUST carry a valid lowercase RFC 4122 UUIDv4
+    # karinokagi.jjgadgets.tech/pod-id (fails closed if the mutating webhook did not run).
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !(has(object.metadata.labels) &&
+          'karinokagi.jjgadgets.tech/enrolled' in object.metadata.labels &&
+          object.metadata.labels['karinokagi.jjgadgets.tech/enrolled'] == 'true') ||
+        ('karinokagi.jjgadgets.tech/pod-id' in object.metadata.labels &&
+         object.metadata.labels['karinokagi.jjgadgets.tech/pod-id'].matches('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))
+      message: "Pods with karinokagi.jjgadgets.tech/enrolled=true must have a valid lowercase RFC 4122 UUIDv4 karinokagi.jjgadgets.tech/pod-id label."
+      reason: Forbidden
+
+    # Rule 4 (UPDATE): karinokagi.jjgadgets.tech/enrolled is strictly immutable in
+    # both presence and exact string value across Pod updates.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        ((has(oldObject.metadata.labels) &&
+          'karinokagi.jjgadgets.tech/enrolled' in oldObject.metadata.labels) ==
+         (has(object.metadata.labels) &&
+          'karinokagi.jjgadgets.tech/enrolled' in object.metadata.labels) &&
+         (!(has(oldObject.metadata.labels) &&
+            'karinokagi.jjgadgets.tech/enrolled' in oldObject.metadata.labels) ||
+          oldObject.metadata.labels['karinokagi.jjgadgets.tech/enrolled'] ==
+          object.metadata.labels['karinokagi.jjgadgets.tech/enrolled']))
+      message: "Label karinokagi.jjgadgets.tech/enrolled is immutable after Pod creation."
+      reason: Forbidden
+
+    # Rule 5 (UPDATE): karinokagi.jjgadgets.tech/pod-id is strictly immutable in
+    # both presence and exact string value across Pod updates.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        ((has(oldObject.metadata.labels) &&
+          'karinokagi.jjgadgets.tech/pod-id' in oldObject.metadata.labels) ==
+         (has(object.metadata.labels) &&
+          'karinokagi.jjgadgets.tech/pod-id' in object.metadata.labels) &&
+         (!(has(oldObject.metadata.labels) &&
+            'karinokagi.jjgadgets.tech/pod-id' in oldObject.metadata.labels) ||
+          oldObject.metadata.labels['karinokagi.jjgadgets.tech/pod-id'] ==
+          object.metadata.labels['karinokagi.jjgadgets.tech/pod-id']))
+      message: "Label karinokagi.jjgadgets.tech/pod-id is immutable after Pod creation."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: karinokagi-pod-enrollment-guard
+  labels:
+    app.kubernetes.io/name: karinokagi
+    app.kubernetes.io/component: admission
+    app.kubernetes.io/part-of: karinokagi
+spec:
+  policyName: karinokagi-pod-enrollment-guard
+  validationActions:
+    - Deny
