@@ -1,0 +1,193 @@
+// Package peer implements Active-Active sibling replica discovery via
+// Kubernetes EndpointSlices and authenticated TLS 1.3 peer-to-peer RAM lookups
+// on :8444 for single-use attestations and PendingReview user prompts.
+package peer
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+const (
+	certFileName = "tls.crt"
+	keyFileName  = "tls.key"
+	caFileName   = "ca.crt"
+)
+
+// CertReloader dynamically reloads cert-manager serving certificates (tls.crt,
+// tls.key) and CA bundle (ca.crt) from a directory without process restart.
+type CertReloader struct {
+	dir    string
+	logger *slog.Logger
+
+	mu       sync.RWMutex
+	cert     *tls.Certificate
+	certInfo os.FileInfo
+	keyInfo  os.FileInfo
+
+	caPool *x509.CertPool
+	caInfo os.FileInfo
+}
+
+// NewCertReloader initializes a CertReloader from certDir and eagerly loads
+// the serving key pair and CA certificate, failing closed if unreadable.
+func NewCertReloader(certDir string, logger *slog.Logger) (*CertReloader, error) {
+	if certDir == "" {
+		return nil, errors.New("peer cert directory must be non-empty")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	r := &CertReloader{
+		dir:    certDir,
+		logger: logger,
+	}
+	if err := r.reloadKeyPair(); err != nil {
+		return nil, fmt.Errorf("load initial peer serving certificate: %w", err)
+	}
+	if err := r.reloadCA(); err != nil {
+		return nil, fmt.Errorf("load initial peer CA certificate: %w", err)
+	}
+	return r, nil
+}
+
+// ServerTLSConfig returns a TLS 1.3-minimum server tls.Config backed by
+// zero-downtime GetCertificate reloading.
+func (r *CertReloader) ServerTLSConfig() (*tls.Config, error) {
+	if err := r.reloadKeyPair(); err != nil {
+		r.mu.RLock()
+		hasCert := r.cert != nil
+		r.mu.RUnlock()
+		if !hasCert {
+			return nil, err
+		}
+	}
+	return &tls.Config{
+		MinVersion:     tls.VersionTLS13,
+		GetCertificate: r.GetCertificate,
+	}, nil
+}
+
+// GetCertificate implements tls.Config.GetCertificate, hot-reloading tls.crt
+// and tls.key whenever their inode, size, or modification time changes.
+func (r *CertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if err := r.reloadKeyPair(); err != nil {
+		r.mu.RLock()
+		fallback := r.cert
+		r.mu.RUnlock()
+		if fallback != nil {
+			r.logger.Warn("peer serving cert reload failed; continuing with previous cert", "error", err)
+			return fallback, nil
+		}
+		return nil, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.cert == nil {
+		return nil, errors.New("no peer serving certificate loaded")
+	}
+	return r.cert, nil
+}
+
+// ClientTLSConfig returns a fresh TLS 1.3-minimum client tls.Config using the
+// latest hot-reloaded ca.crt pool and verifying serverName.
+func (r *CertReloader) ClientTLSConfig(serverName string) (*tls.Config, error) {
+	if err := r.reloadCA(); err != nil {
+		r.mu.RLock()
+		hasPool := r.caPool != nil
+		r.mu.RUnlock()
+		if !hasPool {
+			return nil, err
+		}
+		r.logger.Warn("peer CA reload failed; continuing with previous CA bundle", "error", err)
+	}
+	r.mu.RLock()
+	pool := r.caPool
+	r.mu.RUnlock()
+	if pool == nil {
+		return nil, errors.New("no peer CA pool loaded")
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ServerName: serverName,
+		RootCAs:    pool,
+	}, nil
+}
+
+func (r *CertReloader) reloadKeyPair() error {
+	certPath := filepath.Join(r.dir, certFileName)
+	keyPath := filepath.Join(r.dir, keyFileName)
+
+	ci, err := os.Stat(certPath)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", certFileName, err)
+	}
+	ki, err := os.Stat(keyPath)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", keyFileName, err)
+	}
+
+	r.mu.RLock()
+	unchanged := r.cert != nil && fileUnchanged(r.certInfo, ci) && fileUnchanged(r.keyInfo, ki)
+	r.mu.RUnlock()
+	if unchanged {
+		return nil
+	}
+
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return fmt.Errorf("load keypair: %w", err)
+	}
+
+	r.mu.Lock()
+	r.cert = &pair
+	r.certInfo = ci
+	r.keyInfo = ki
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *CertReloader) reloadCA() error {
+	caPath := filepath.Join(r.dir, caFileName)
+	info, err := os.Stat(caPath)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", caFileName, err)
+	}
+
+	r.mu.RLock()
+	unchanged := r.caPool != nil && fileUnchanged(r.caInfo, info)
+	r.mu.RUnlock()
+	if unchanged {
+		return nil
+	}
+
+	pemBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", caFileName, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return fmt.Errorf("parse %s: no valid PEM certificates found", caFileName)
+	}
+
+	r.mu.Lock()
+	r.caPool = pool
+	r.caInfo = info
+	r.mu.Unlock()
+	return nil
+}
+
+func fileUnchanged(prev, cur os.FileInfo) bool {
+	if prev == nil || cur == nil {
+		return false
+	}
+	return os.SameFile(prev, cur) &&
+		prev.Size() == cur.Size() &&
+		prev.ModTime().Equal(cur.ModTime())
+}
