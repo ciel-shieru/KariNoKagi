@@ -1,0 +1,325 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: networkaccessrequests.karinokagi.jjgadgets.tech
+  labels:
+    app.kubernetes.io/managed-by: karinokagi
+spec:
+  group: karinokagi.jjgadgets.tech
+  names:
+    kind: NetworkAccessRequest
+    listKind: NetworkAccessRequestList
+    plural: networkaccessrequests
+    singular: networkaccessrequest
+    shortNames:
+      - nar
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: SOURCE POD
+          type: string
+          jsonPath: .spec.sourcePod.name
+        - name: DEST TYPE
+          type: string
+          jsonPath: .spec.destinationType
+        - name: PHASE
+          type: string
+          jsonPath: .status.phase
+        - name: VALIDITY
+          type: string
+          jsonPath: .spec.validityMode
+        - name: REVIEWER
+          type: string
+          jsonPath: .status.reviewer
+        - name: EXPIRES AT
+          type: date
+          jsonPath: .status.expiresAt
+        - name: AGE
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          description: NetworkAccessRequest records a Just-In-Time network egress request and its lifecycle state. User prompts are never persisted in this resource.
+          type: object
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: Desired network egress request parameters validated by KariNoKagi.
+              type: object
+              x-kubernetes-validations:
+                - rule: "!has(self.destinationType) || (self.destinationType == 'fqdn' && has(self.destination.fqdn)) || (self.destinationType == 'cidr' && has(self.destination.cidr)) || (self.destinationType == 'pod' && has(self.destination.pod))"
+                  message: "spec.destinationType must match the active branch of spec.destination"
+              required:
+                - sourcePod
+                - policyKind
+                - validityMode
+                - justification
+                - destination
+                - ports
+              properties:
+                sourcePod:
+                  description: Server-verified identity of the requesting Pod.
+                  type: object
+                  required:
+                    - name
+                    - uid
+                    - podID
+                    - serviceAccount
+                  properties:
+                    name:
+                      type: string
+                      minLength: 1
+                    uid:
+                      type: string
+                      minLength: 1
+                    podID:
+                      type: string
+                      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                    serviceAccount:
+                      type: string
+                      minLength: 1
+                    sessionID:
+                      type: string
+                policyKind:
+                  type: string
+                  enum:
+                    - kubernetes
+                    - cilium
+                    - kube-network-policies
+                validityMode:
+                  type: string
+                  enum:
+                    - ttl
+                    - turn
+                    - session
+                requestedDuration:
+                  type: string
+                justification:
+                  type: string
+                  minLength: 1
+                  maxLength: 2000
+                destinationType:
+                  type: string
+                  enum:
+                    - fqdn
+                    - cidr
+                    - pod
+                destination:
+                  description: L3 egress destination. Exactly one of fqdn, cidr, or pod must be set.
+                  type: object
+                  minProperties: 1
+                  maxProperties: 1
+                  properties:
+                    fqdn:
+                      type: object
+                      required:
+                        - hostnames
+                      properties:
+                        hostnames:
+                          type: array
+                          minItems: 1
+                          maxItems: 32
+                          items:
+                            type: string
+                            minLength: 1
+                    cidr:
+                      type: object
+                      required:
+                        - prefixes
+                      properties:
+                        prefixes:
+                          type: array
+                          minItems: 1
+                          maxItems: 32
+                          items:
+                            type: string
+                            minLength: 1
+                    pod:
+                      type: object
+                      required:
+                        - targets
+                      properties:
+                        targets:
+                          type: array
+                          minItems: 1
+                          maxItems: 16
+                          items:
+                            type: object
+                            required:
+                              - podSelector
+                              - namespaceSelector
+                            properties:
+                              podSelector:
+                                type: object
+                                properties:
+                                  matchLabels:
+                                    type: object
+                                    additionalProperties:
+                                      type: string
+                                  matchExpressions:
+                                    type: array
+                                    items:
+                                      type: object
+                                      required:
+                                        - key
+                                        - operator
+                                      properties:
+                                        key:
+                                          type: string
+                                        operator:
+                                          type: string
+                                        values:
+                                          type: array
+                                          items:
+                                            type: string
+                              namespaceSelector:
+                                type: object
+                                properties:
+                                  matchLabels:
+                                    type: object
+                                    additionalProperties:
+                                      type: string
+                                  matchExpressions:
+                                    type: array
+                                    items:
+                                      type: object
+                                      required:
+                                        - key
+                                        - operator
+                                      properties:
+                                        key:
+                                          type: string
+                                        operator:
+                                          type: string
+                                        values:
+                                          type: array
+                                          items:
+                                            type: string
+                ports:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items:
+                    type: object
+                    required:
+                      - port
+                      - protocol
+                    properties:
+                      port:
+                        type: integer
+                        format: int32
+                        minimum: 1
+                        maximum: 65535
+                      protocol:
+                        type: string
+                        enum:
+                          - TCP
+                          - UDP
+            status:
+              description: Observed review decision, enforcement, and expiry status.
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum:
+                    - PendingReview
+                    - Approved
+                    - Denied
+                    - Expired
+                    - Revoked
+                reviewer:
+                  type: string
+                decisionReason:
+                  type: string
+                llmEscalationReason:
+                  type: string
+                terminationReason:
+                  type: string
+                  enum:
+                    - ttl_expired
+                    - turn_ended
+                    - session_ended
+                    - agent_revoked
+                    - admin_revoked
+                    - pod_terminated
+                childPolicyRef:
+                  type: object
+                  required:
+                    - apiVersion
+                    - kind
+                    - name
+                  properties:
+                    apiVersion:
+                      type: string
+                      minLength: 1
+                    kind:
+                      type: string
+                      minLength: 1
+                    name:
+                      type: string
+                      minLength: 1
+                    namespace:
+                      type: string
+                policyApplied:
+                  type: boolean
+                notifiedAt:
+                  type: string
+                  format: date-time
+                grantedAt:
+                  type: string
+                  format: date-time
+                expiresAt:
+                  type: string
+                  format: date-time
+                terminatedAt:
+                  type: string
+                  format: date-time
+                callbackTokenHash:
+                  type: string
+                  pattern: "^([0-9a-f]{64})?$"
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    properties:
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      message:
+                        type: string
+                        maxLength: 32768
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      reason:
+                        type: string
+                        minLength: 1
+                        maxLength: 1024
+                      status:
+                        type: string
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                      type:
+                        type: string
+                        maxLength: 316
