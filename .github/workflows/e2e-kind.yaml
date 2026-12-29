@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build -t "${E2E_IMAGE_REPO}:${E2E_IMAGE_TAG}" .
-          docker pull "${E2E_HELPER_IMAGE}"
+          docker pull --platform linux/amd64 "${E2E_HELPER_IMAGE}"
 
       - name: Prepare and lint Helm chart
         run: mise run helm-lint
@@ -54,7 +54,9 @@ jobs:
             --name "${KIND_CLUSTER_NAME}" \
             --config test/e2e/kind-config.yaml
           mise exec -- kind load docker-image "${E2E_IMAGE_REPO}:${E2E_IMAGE_TAG}" --name "${KIND_CLUSTER_NAME}"
-          mise exec -- kind load docker-image "${E2E_HELPER_IMAGE}" --name "${KIND_CLUSTER_NAME}"
+          docker save --platform linux/amd64 -o /tmp/e2e-helper.tar "${E2E_HELPER_IMAGE}"
+          mise exec -- kind load image-archive /tmp/e2e-helper.tar --name "${KIND_CLUSTER_NAME}"
+          rm -f /tmp/e2e-helper.tar
 
       - name: Install Cilium CNI and wait for cluster readiness
         run: |
