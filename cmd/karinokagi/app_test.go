@@ -211,6 +211,33 @@ func TestBuildManagerOptions(t *testing.T) {
 	if opts.WebhookServer != whSrv {
 		t.Error("WebhookServer mismatch")
 	}
+	if len(opts.Cache.DefaultNamespaces) != 0 {
+		t.Errorf("Cache.DefaultNamespaces = %v, want empty (cluster-wide default for non-EndpointSlice resources)", opts.Cache.DefaultNamespaces)
+	}
+	assertEndpointSliceCacheNamespace(t, opts.Cache, cfg.PodNamespace)
+
+	t.Run("trims PodNamespace for leader election and EndpointSlice cache", func(t *testing.T) {
+		trimmedCfg := validTestConfig(t, certDir)
+		trimmedCfg.PodNamespace = "  karinokagi-ha  "
+		got, err := BuildManagerOptions(trimmedCfg, scheme, whSrv)
+		if err != nil {
+			t.Fatalf("BuildManagerOptions(trimmed PodNamespace) error = %v", err)
+		}
+		if got.LeaderElectionNamespace != "karinokagi-ha" {
+			t.Errorf("LeaderElectionNamespace = %q, want %q", got.LeaderElectionNamespace, "karinokagi-ha")
+		}
+		assertEndpointSliceCacheNamespace(t, got.Cache, "karinokagi-ha")
+	})
+
+	t.Run("empty or whitespace PodNamespace fails closed", func(t *testing.T) {
+		for _, ns := range []string{"", "   \t\n "} {
+			badCfg := validTestConfig(t, certDir)
+			badCfg.PodNamespace = ns
+			if _, err := BuildManagerOptions(badCfg, scheme, whSrv); err == nil {
+				t.Errorf("BuildManagerOptions(PodNamespace=%q) = nil error, want fail-closed error", ns)
+			}
+		}
+	})
 
 	if _, err := BuildManagerOptions(nil, scheme, whSrv); err == nil {
 		t.Error("expected error for nil cfg")
@@ -220,6 +247,35 @@ func TestBuildManagerOptions(t *testing.T) {
 	}
 	if _, err := BuildManagerOptions(cfg, scheme, nil); err == nil {
 		t.Error("expected error for nil webhookServer")
+	}
+}
+
+func assertEndpointSliceCacheNamespace(t *testing.T, cacheOpts cache.Options, wantNamespace string) {
+	t.Helper()
+	var (
+		found bool
+		byObj cache.ByObject
+	)
+	for obj, cfg := range cacheOpts.ByObject {
+		if _, ok := obj.(*discoveryv1.EndpointSlice); ok {
+			if found {
+				t.Fatal("Cache.ByObject contains duplicate *discoveryv1.EndpointSlice entries")
+			}
+			found = true
+			byObj = cfg
+		}
+	}
+	if !found {
+		t.Fatalf("Cache.ByObject missing *discoveryv1.EndpointSlice entry: %#v", cacheOpts.ByObject)
+	}
+	if _, hasAll := byObj.Namespaces[cache.AllNamespaces]; hasAll {
+		t.Fatalf("EndpointSlice cache must not watch cache.AllNamespaces (%q): %#v", cache.AllNamespaces, byObj.Namespaces)
+	}
+	if len(byObj.Namespaces) != 1 {
+		t.Fatalf("EndpointSlice Cache.ByObject.Namespaces len = %d (%#v), want strictly 1 namespace (%q)", len(byObj.Namespaces), byObj.Namespaces, wantNamespace)
+	}
+	if _, ok := byObj.Namespaces[wantNamespace]; !ok {
+		t.Fatalf("EndpointSlice Cache.ByObject.Namespaces = %#v, want key %q", byObj.Namespaces, wantNamespace)
 	}
 }
 

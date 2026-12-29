@@ -194,6 +194,10 @@ func BuildManagerOptions(cfg *config.Config, scheme *runtime.Scheme, webhookServ
 	if webhookServer == nil {
 		return ctrl.Options{}, errors.New("manager options: webhook server must not be nil")
 	}
+	podNamespace := strings.TrimSpace(cfg.PodNamespace)
+	if podNamespace == "" {
+		return ctrl.Options{}, errors.New("manager options: POD_NAMESPACE must be non-empty")
+	}
 	if _, _, err := parseListenAddr(cfg.MCPListenAddr); err != nil {
 		return ctrl.Options{}, fmt.Errorf("manager options: MCP_LISTEN_ADDR: %w", err)
 	}
@@ -209,13 +213,25 @@ func BuildManagerOptions(cfg *config.Config, scheme *runtime.Scheme, webhookServ
 
 	return ctrl.Options{
 		Scheme: scheme,
+		Cache: cache.Options{
+			// EndpointSlice RBAC is strictly namespace-scoped to KariNoKagi's own
+			// release namespace (least privilege). Scope its informer cache here so
+			// controller-runtime never starts a cluster-wide EndpointSlice reflector.
+			ByObject: map[client.Object]cache.ByObject{
+				&discoveryv1.EndpointSlice{}: {
+					Namespaces: map[string]cache.Config{
+						podNamespace: {},
+					},
+				},
+			},
+		},
 		Metrics: metricsserver.Options{
 			BindAddress: strings.TrimSpace(cfg.MetricsListenAddr),
 		},
 		HealthProbeBindAddress:  strings.TrimSpace(cfg.HealthProbeAddr),
 		LeaderElection:          cfg.LeaderElectionEnabled,
 		LeaderElectionID:        cfg.LeaderElectionID,
-		LeaderElectionNamespace: cfg.PodNamespace,
+		LeaderElectionNamespace: podNamespace,
 		WebhookServer:           webhookServer,
 	}, nil
 }

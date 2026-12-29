@@ -940,3 +940,149 @@ func TestPeerClientValidationServerGuardsAndShutdown(t *testing.T) {
 		t.Fatal("ListenAndServe did not shut down cleanly within timeout")
 	}
 }
+
+type blockingDiscoverer struct {
+	mu               sync.Mutex
+	boundedDeadlines []bool
+	maxRemaining     time.Duration
+}
+
+func (b *blockingDiscoverer) Discover(ctx context.Context) ([]string, error) {
+	dl, ok := ctx.Deadline()
+	bounded := ok && time.Until(dl) <= b.maxRemaining
+	b.mu.Lock()
+	b.boundedDeadlines = append(b.boundedDeadlines, bounded)
+	b.mu.Unlock()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (b *blockingDiscoverer) allBoundedDeadlines() (int, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, ok := range b.boundedDeadlines {
+		if !ok {
+			return len(b.boundedDeadlines), false
+		}
+	}
+	return len(b.boundedDeadlines), len(b.boundedDeadlines) > 0
+}
+
+func TestPeerClientDiscoveryTimeoutFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	pki := newTestPKI(t)
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("peer-tok"), 0o400); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	cfg := testPeerConfig(pki.dir, tokenPath)
+	logger := logging.NewLogger(&bytes.Buffer{}, slog.LevelError)
+	reloader, err := peer.NewCertReloader(pki.dir, logger)
+	if err != nil {
+		t.Fatalf("NewCertReloader: %v", err)
+	}
+
+	const clientTimeout = 50 * time.Millisecond
+	const maxAllowed = 1 * time.Second
+	disc := &blockingDiscoverer{maxRemaining: maxAllowed}
+	localPrompts := attest.NewPromptStore()
+
+	cli, err := peer.NewClient(cfg, disc, reloader,
+		peer.WithRequestTimeout(clientTimeout),
+		peer.WithLocalPromptStore(localPrompts),
+		peer.WithLogger(logger),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Simulate a long-lived /mcp outer request context that far exceeds c.timeout.
+	outerCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	hash := strings.Repeat("a", 64)
+
+	t.Run("PopAttestation by exact ID", func(t *testing.T) {
+		start := time.Now()
+		_, err := cli.PopAttestation(outerCtx, "11111111111111111111111111111111", attest.ToolRequestNetworkAccess, hash)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("PopAttestation(by ID) err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= maxAllowed {
+			t.Fatalf("PopAttestation(by ID) took %v, want < %v", elapsed, maxAllowed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("PopAttestation by hash", func(t *testing.T) {
+		start := time.Now()
+		_, err := cli.PopAttestation(outerCtx, "", attest.ToolRequestNetworkAccess, hash)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("PopAttestation(by hash) err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= maxAllowed {
+			t.Fatalf("PopAttestation(by hash) took %v, want < %v", elapsed, maxAllowed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("InspectHashAcrossPeers", func(t *testing.T) {
+		start := time.Now()
+		_, err := cli.InspectHashAcrossPeers(outerCtx, attest.ToolRequestNetworkAccess, hash)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("InspectHashAcrossPeers err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= maxAllowed {
+			t.Fatalf("InspectHashAcrossPeers took %v, want < %v", elapsed, maxAllowed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("FetchPrompt", func(t *testing.T) {
+		start := time.Now()
+		prompt, ok := cli.FetchPrompt(outerCtx, types.UID("nar-uid-timeout"))
+		elapsed := time.Since(start)
+		if ok || prompt != "" {
+			t.Fatalf("FetchPrompt = (%q, %v), want (\"\", false)", prompt, ok)
+		}
+		if elapsed >= maxAllowed {
+			t.Fatalf("FetchPrompt took %v, want < %v", elapsed, maxAllowed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("DeletePromptAll", func(t *testing.T) {
+		narUID := types.UID("nar-uid-wipe-on-timeout")
+		localPrompts.Put(narUID, "EPHEMERAL_PROMPT", time.Minute)
+
+		start := time.Now()
+		cli.DeletePromptAll(outerCtx, narUID)
+		elapsed := time.Since(start)
+		if elapsed >= maxAllowed {
+			t.Fatalf("DeletePromptAll took %v, want < %v", elapsed, maxAllowed)
+		}
+		if _, stillPresent := localPrompts.Get(narUID); stillPresent {
+			t.Fatal("DeletePromptAll failed to wipe local prompt store before remote discovery timed out")
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	calls, allBounded := disc.allBoundedDeadlines()
+	if calls != 5 || !allBounded {
+		t.Fatalf("blockingDiscoverer calls=%d allBounded=%v, want 5 and true", calls, allBounded)
+	}
+}

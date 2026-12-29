@@ -543,8 +543,14 @@ func (c *Client) DeletePromptAll(ctx context.Context, narUID types.UID) {
 	wg.Wait()
 }
 
+func (c *Client) discoverPeers(ctx context.Context) ([]string, error) {
+	discCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	return c.discoverer.Discover(discCtx)
+}
+
 func (c *Client) discoverValidatedPeers(ctx context.Context) ([]string, error) {
-	rawPeers, err := c.discoverer.Discover(ctx)
+	rawPeers, err := c.discoverPeers(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("discover peers: %w", err)
 	}
