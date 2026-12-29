@@ -1,7 +1,10 @@
 # KariNoKagi — Engineering & Security Review Log
 
-**Last Updated:** 2026-12-27 (covers Wave 1 commits `7ce4a34`, `65f1029`, `475f85e` and Wave 2 through board `#38` / commit `029d633`)  
-**Companion Tracker:** [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md)
+**Last Updated:** 2026-12-28. Covers Wave 1 (`7ce4a34`, `65f1029`, `475f85e`) and Wave 2 through board `#43`: approved `029d633`, plus [UNREVIEWED] snapshots `3ae36ce`, `5ac1136`, `5c8837c`.  
+**Companion Tracker:** [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md) · **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md)
+
+> [!NOTE]
+> Sections marked **[UNREVIEWED]** describe fixes as reported by the authoring worker (or as seen by `plan-docs` in code inspection). Carbon High Round 2 review has not yet verified them.
 
 This document records non-obvious architectural decisions, dependency/toolchain constraints, and subtle security bugs uncovered during implementation and adversarial **Carbon High** security reviews (`@reviewer-foundation`, `@reviewer-sec`, `@reviewer-core`).
 
@@ -61,17 +64,17 @@ This document records non-obvious architectural decisions, dependency/toolchain 
 
 ---
 
-## 5. Pod Mutating Webhook Hardening (`internal/admission` — Fixing `#32`)
+## 5. Pod Mutating Webhook Hardening (`internal/admission` — Round 1 Fixes Committed `3ae36ce` [UNREVIEWED])
 
-Findings raised by `@reviewer-sec` in `#32` (fixes currently in progress by `@admission`):
+Findings raised by `reviewer-sec` in `#32`; Round 1 fixes reported by `admission` in `#41` and committed as `3ae36ce` (`wip(admission) [UNREVIEWED]`, pending Round 2 verification; `go test -race` PASS at 85.7%, `golangci-lint` 0 issues):
 - **Go `encoding/json` Duplicate-Key & Case-Folded Field Smuggling Bypass (CRITICAL)**:
   - Standard `encoding/json.Decoder.Decode` silently accepts duplicate exact JSON keys (`{"volumes":[...],"volumes":[]}`) and matches struct fields case-insensitively (`"volumeMounts"` followed by `"VolumeMounts"`). A malicious Pod payload can place a colliding mount in `"volumeMounts"` and overwrite the decoded Go struct slice with a benign `"VolumeMounts"`, passing `checkVolumeAndMountCollisions` while `PatchResponseFromRaw` leaves the colliding mount intact at index 0 in `req.Object.Raw`.
-  - **Required Architecture**: Validate UTF-8 and walk the JSON token stream (`UseNumber()`, max depth `<= 64`) rejecting duplicate exact keys across every JSON object and case-folded aliases of structural K8s schema keys (`AdmissionReview`, Pod root, `metadata`, `spec`, volumes, containers, mounts/devices) while still permitting mixed-case user keys in `metadata.labels`/`annotations`; compute RFC 6902 JSONPatch directly against `req.Object.Raw` so unknown container/volume fields survive untouched.
+  - **Implemented Fix (`#41`, [UNREVIEWED])**: Added stdlib `decodeStrictJSONMap` (`internal/admission/strict_json.go`) validating `utf8.Valid`, single root JSON object, nesting depth `<= 64`, zero duplicate exact keys across every nested JSON object, and no trailing tokens (`UseNumber()`). Added `validateAdmissionReviewSchemaKeys` and `validatePodSchemaKeys` (`validateStrictStructObject`) rejecting non-canonical case-folded Kubernetes schema keys and case-colliding keys on `AdmissionReview`, `request`, `kind`/`resource`/`requestKind`/`requestResource`, Pod root, `metadata`, `spec`, `volumes[]`, `containers[]`, `initContainers[]`, `ephemeralContainers[]`, `volumeMounts[]`, and `volumeDevices[]`, while keeping mixed-case user keys allowed inside `metadata.labels` and `metadata.annotations`. Mutates `rawDoc` (`map[string]any` with `UseNumber()`) directly and computes `cradmission.PatchResponseFromRaw(req.Object.Raw, mutatedRawJSON)` so unknown fields and exact integer literals survive untouched.
 - **Relative `mountPath` Normalization Bypass & Unchecked `VolumeDevices` (HIGH)**:
-  - Prepending `"/"` to relative paths turns `mountPath: "karinokagi"` into `"/karinokagi"`, bypassing collision detection against `"/var/run/secrets/karinokagi"`. Any `mountPath` or `devicePath` not starting with `"/"`, containing leading/trailing whitespace, or containing ASCII control chars must be rejected fail-closed.
-  - `VolumeDevices` (`vd.Name == "karinokagi-token"` and `vd.DevicePath` collision) must be checked across `Containers`, `InitContainers`, and `EphemeralContainers`.
-- **Strict `AdmissionReview` Typing (MEDIUM)**:
-  - Require exact `apiVersion == "admission.k8s.io/v1"` and `kind == "AdmissionReview"` (rejecting empty fields) and emit `Cache-Control: no-store`.
+  - Prepending `"/"` to relative paths turns `mountPath: "karinokagi"` into `"/karinokagi"`, bypassing collision detection against `"/var/run/secrets/karinokagi"`.
+  - **Implemented Fix (`#41`, [UNREVIEWED])**: `pathsCollide` rejects empty, relative (non-`/`-prefixed), leading/trailing-whitespace-padded, and ASCII control-character (`< 0x20` or `0x7f`) paths before `path.Clean` ancestor/equal/descendant checks. Extended `checkVolumeAndMountCollisions` to check `VolumeDevices` (`Name == config.TokenVolumeName` and `DevicePath`) across `Containers`, `InitContainers`, and `EphemeralContainers`.
+- **Strict `AdmissionReview` Typing & VAP CEL Edge Vectors (MEDIUM)**:
+  - **Implemented Fix (`#41`, [UNREVIEWED])**: `NewHTTPHandler` requires exact `apiVersion == "admission.k8s.io/v1"` and `kind == "AdmissionReview"` (`400` fail-closed if empty/mismatched), emits `Cache-Control: no-store` on both normal and fallback error paths, and `vap_cel_test.go` adds denial vectors for `enrolled="true"` with `pod-id: ""` and trailing-newline UUIDv4.
 
 ---
 
@@ -89,34 +92,39 @@ Findings raised by `@reviewer-sec` in `#31`, fixed in `#35`, and approved in `#3
 
 ---
 
-## 7. Multi-Backend Policy Rendering & 5-Stage Validator (`internal/policy`, `internal/validation` — Fixing `#36`)
+## 7. Multi-Backend Policy Rendering & 5-Stage Validator (`internal/policy`, `internal/validation` — Round 1 Fixes Committed `5ac1136` [UNREVIEWED])
 
-Design notes and findings raised by `@reviewer-core` in `#36` (fixes currently in progress by `@policy-validation`):
+Design notes and findings raised by `reviewer-core` in `#36`; Round 1 fixes reported by `policy-validation` in `#42` and committed as `5ac1136` (`wip(policy,validation) [UNREVIEWED]`, pending Round 2 verification; `go test -race` PASS at 88.7% / 94.3%, `golangci-lint` 0 issues):
 - **Kubernetes Multi-`ownerReferences` AND-Semantics GC Nuance (`#23`, `#30`)**:
   - In Kubernetes, an object with multiple `ownerReferences` is garbage-collected only when **ALL** owners are deleted. Attaching both the source `Pod` and the `NetworkAccessRequest` as owners would prevent `kubectl delete nar` from garbage-collecting the child policy while the Pod is still running.
   - **Design**: Namespaced child policies (`kubernetes`, `cilium`) carry a **single** controller `OwnerReference` pointing to the `NetworkAccessRequest` (`BlockOwnerDeletion: false`, omitted during pre-create `DryRunAll` when `nar.UID == ""`), while the reconciler/Pod-watcher deletes child policies immediately on Pod deletion, expiry, or revocation. Cluster-scoped `ClusterNetworkPolicy` never carries a namespaced `OwnerReference` and is cleaned up by `karinokagi.jjgadgets.tech/request-uid` label lookup.
 - **Cilium Synthetic Identity Label Smuggling, `k8s:` Scoping & Blocked-NS Data-Plane TOCTOU (CRITICAL)**:
   - Merging `target.PodSelector` into Cilium `ToEndpoints` without forbidding `io.cilium.*` and `io.kubernetes.pod.*` keys allows a selector to collide with or overwrite Cilium's synthetic identity labels (`io.kubernetes.pod.namespace`, `io.cilium.k8s.policy.serviceaccount`, etc.). Unprefixed keys in Cilium `EndpointSelector` also parse as `any:<key>` (matching container runtime labels) rather than `k8s:<key>`.
-  - Furthermore, validating `EffectiveBlockedTargetNamespaces()` only at Stage 4 leaves a data-plane TOCTOU gap if namespace labels change during a grant's lifetime. All 3 backends must fail closed on explicit blocked-namespace `MatchLabels` and append `NotIn` exclusions on `kubernetes.io/metadata.name` (or `k8s:io.kubernetes.pod.namespace` in Cilium) whenever a single unblocked namespace is not already pinned.
+  - Furthermore, validating `EffectiveBlockedTargetNamespaces()` only at Stage 4 leaves a data-plane TOCTOU gap if namespace labels change during a grant's lifetime.
+  - **Implemented Fix (`#42`, [UNREVIEWED])**: Added shared `policy.ValidateLabelSelector` rejecting any `podSelector` or `namespaceSelector` key starting with `io.cilium.` or `io.kubernetes.pod.` (or containing `:`), enforced in BOTH `Validator` Stage 2 and `policy.validateRenderInput`. Prefixed Cilium `EndpointSelector` `<domain>/pod-id` and companion DNS `k8s-app` with `labels.LabelSourceK8sKeyPrefix` (`k8s:`). Added shared `hardenedNamespaceSelector(cfg, nsSel)` across all 3 backends failing closed on blocked-namespace `MatchLabels` pins and appending `NotIn` `EffectiveBlockedTargetNamespaces()` on `kubernetes.io/metadata.name` (mapped to `k8s:io.kubernetes.pod.namespace` in Cilium) whenever a single unblocked namespace is not already pinned.
 - **Bidirectional Wildcard FQDN Blocklist Overlap & Glob Fail-Open (CRITICAL)**:
-  - Non-simple blocked patterns like `api-*.example.com` or `**.corp.example.com` were bypassed by wildcard requests like `*.example.com`, and `path.Match` returning `path.ErrBadPattern` (e.g. `[unclosed`) failed open (`false`). Requires fail-closed glob validation in `NewValidator` and exact label-by-label bidirectional glob/suffix intersection normalizing leading `**.` identically to `*.`.
+  - Non-simple blocked patterns like `api-*.example.com` or `**.corp.example.com` were bypassed by wildcard requests like `*.example.com`, and `path.Match` returning `path.ErrBadPattern` (e.g. `[unclosed`) failed open (`false`).
+  - **Implemented Fix (`#42`, [UNREVIEWED])**: `NewValidator` validates every `BlockedFQDNPatterns` entry at construction; `fqdnPatternsOverlap` fails closed (`return true`) on any parse/glob error, normalizes leading `**.` identically to `*.`, and performs label-by-label bidirectional glob/suffix intersection across concrete and wildcard requests.
 - **`ClusterNetworkPolicy` `+listType=set` Duplicates & Collision Resistance (HIGH)**:
-  - Upstream `ClusterNetworkPolicy` declares `+listType=set` on `domainNames` and `networks`; case-folded duplicate hostnames, equivalent CIDRs, or duplicate `(port, protocol)` entries fail real `kube-apiserver` validation. Must reject duplicates in Stage 2 and deduplicate defensively in `policy` renderers, reject `corev1.PodUnknown` and terminating namespaces in Stage 4, and widen `PolicyName` hash suffix from 8 to 12–16 hex chars to avoid cluster-scoped birthday collisions.
+  - Upstream `ClusterNetworkPolicy` declares `+listType=set` on `domainNames` and `networks`; case-folded duplicate hostnames, equivalent CIDRs, or duplicate `(port, protocol)` entries fail real `kube-apiserver` validation.
+  - **Implemented Fix (`#42`, [UNREVIEWED])**: Rejects duplicate normalized FQDNs, canonical CIDRs, and `(port, protocol)` pairs in Stage 2 and adds order-preserving defensive deduplication (`dedupPorts`, `dedupNormalizedHostnames`, `dedupCanonicalCIDRs`) in renderers; adds shared `policy.ValidateNamespace` and `policy.ValidatePodID` enforced in both Stage 2 and `validateRenderInput`; rejects `corev1.PodUnknown` and skips terminating unblocked namespaces (after checking blocked namespaces) in Stage 4; widens `PolicyName` hash suffix from 8 to 16 hex chars (64-bit).
 
 ---
 
-## 8. LLM Reviewer, Signed Human Card & 6 Notification Channels (`internal/review` — Fixing `#37`)
+## 8. LLM Reviewer, Signed Human Card & 6 Notification Channels (`internal/review` — Mid-Fix Snapshot Committed `5c8837c` [UNREVIEWED])
 
-Findings raised by `@reviewer-core` in `#37` (fixes currently in progress by `@review-engine`):
+Findings raised by `reviewer-core` in `#37`; `review-engine` was paused by quota before posting a Round 1 fix summary and its working tree was checkpointed at `5c8837c` (`wip(review) [UNREVIEWED]`; `go test -race` PASS at 76.2% `human` / 81.3% `llm` / 72.7% `notifier`, `golangci-lint` 0 issues). Code inspection shows edits touching all 5 finding groups, pending author completion & `reviewer-core` Round 2 audit:
 - **Production 15s `http.Client.Timeout` Aborting 30s Long-Polls (CRITICAL)**:
-  - Sharing a 15s `http.Client.Timeout` across Matrix `/_matrix/client/v3/sync` (`timeout=30000`) and Telegram `getUpdates` (`timeout=30`) aborts every idle long-poll mid-wait in production. Long-poll RPCs must clone the client with `Timeout: 0` and enforce `context.WithTimeout(ctx, pollDuration + 10s)`. Default HTTP clients in `llm` and `notifier` must also disable automatic redirects (`http.ErrUseLastResponse`) so Bearer/Bot tokens never follow redirects.
+  - Sharing a 15s `http.Client.Timeout` across Matrix `/_matrix/client/v3/sync` (`timeout=30000`) and Telegram `getUpdates` (`timeout=30`) aborts every idle long-poll mid-wait in production.
+  - **Observed in `5c8837c` ([UNREVIEWED])**: Added `cloneClientForLongPoll` (`Timeout: 0` + per-request poll deadline) on Matrix and Telegram, disabled automatic redirects (`http.ErrUseLastResponse`) in `llm` and `notifier`, and added long-poll tests exceeding the short RPC timeout.
 - **Matrix Shared-Room Capability Token Leak & Cross-Namespace Bare-Name Collision (CRITICAL)**:
-  - Embedding `alert.ReviewCardURL` (containing `?token=<256-bit-token>`) in a Matrix room message exposes the bearer capability token to non-allowlisted room members and homeserver URL-preview crawlers, bypassing `MATRIX_ALLOWED_USERS`. Matrix must omit `ReviewCardURL` (matching Discord/Telegram), key `refToKey` strictly by qualified `<namespace>/<name>` (never bare `<name>`), and ignore scrollback events with `origin_server_ts < sentAtMs`.
+  - Embedding `alert.ReviewCardURL` (containing `?token=<256-bit-token>`) in a Matrix room message exposes the bearer capability token to non-allowlisted room members and homeserver URL-preview crawlers, bypassing `MATRIX_ALLOWED_USERS`.
+  - **Observed in `5c8837c` ([UNREVIEWED])**: Removed `ReviewCardURL` from Matrix room messages, keyed `refToKey` strictly by qualified `<namespace>/<name>`, and tracked `sentAtMs` to ignore scrollback events with `origin_server_ts < sentAtMs`.
 - **LLM Error-Log `user_prompt` Reflection & Unicode `Cf` ASCII-Smuggling (HIGH)**:
-  - Prompt-injected LLMs can echo `<verified_user_prompt>` inside an unknown JSON field name (`DisallowUnknownFields` error) or invalid `action` value, causing `failClosed` to log `user_prompt` via `err.Error()`. `parseStrictDecision` must return static error strings without echoing raw LLM tokens, scrub `*url.Error` across `llm`/`notifier`, fail closed on `finish_reason == "content_filter"`, and strip `unicode.Cf` (Tag block `U+E0000..U+E007F`, Bidi overrides `U+202A..U+202E`/`U+2066..U+2069`, zero-width chars) and `U+2028`/`U+2029` plus escape `&`/`<`/`>`/fullwidth `＜`/`＞` in `SanitizeUntrustedText`.
+  - Prompt-injected LLMs can echo `<verified_user_prompt>` inside an unknown JSON field name (`DisallowUnknownFields` error) or invalid `action` value, causing `failClosed` to log `user_prompt` via `err.Error()`.
+  - **Observed in `5c8837c` ([UNREVIEWED])**: Static parse error strings (no raw LLM token echo), `*url.Error` scrubbing across `llm`/`webhook`/`ntfy`/`pushover`/`matrix`/`telegram`, `finish_reason == "content_filter"` fail-close, and `unicode.Cf` / `U+2028` / `U+2029` stripping plus `&amp;`/`&lt;`/`&gt;` escaping in `SanitizeUntrustedText`.
 - **Callback Token Timing/State Oracle & HTML Card Single-`<form>` Bug (HIGH)**:
-  - Checking `Phase != PhasePendingReview` (409) or `ErrReviewExpired` (410) before constant-time token comparison creates a pre-token state oracle on expired CRs. Constant-time SHA-256 verification must run **first** whenever `CallbackTokenHash` is present.
-  - Sharing one HTML `<form>` between Approve and Deny with Preset `#1` pre-checked causes typing a custom reason then clicking Approve to leak deny text into approval `DecisionReason`, or clicking Deny without changing the radio to silently discard the custom reason. Approve and Deny must be separate `<form>` elements, and submitting both `PresetIndex > 0` and non-empty `CustomReason` must fail closed (`400`).
+  - Checking `Phase != PhasePendingReview` (409) or `ErrReviewExpired` (410) before constant-time token comparison creates a pre-token state oracle on expired CRs. Sharing one HTML `<form>` between Approve and Deny with Preset `#1` pre-checked causes draft custom reasons to leak into approvals or be silently discarded on Deny.
+  - **Observed in `5c8837c` ([UNREVIEWED])**: Constant-time SHA-256 verification runs first (with dummy compare when absent), Approve and Deny are split into two separate `<form>` elements, `ErrAmbiguousDenyReason` rejects simultaneous preset + custom reason (`400`), `MaxBytesError` maps to `413`, and `maxConflictRetries = 5` returns conflict errors on undecided `PendingReview` CRs.
 - **Discord Channel/Modal/Gateway Hardening & Telegram `chat.id` Isolation (HIGH)**:
-  - Discord interactions must enforce `channel_id == p.channelID`, clear alert buttons after modal denial via `UpdateOnDecision`, bound Opcode 10 `Hello` read with a 15s timeout, reject cleartext `ws://` `ResumeGatewayURL` downgrades (except loopback `ws://` test URLs), track `hasSeq bool` for sequence `0`, and add `math/rand/v2` initial heartbeat jitter.
-  - Telegram callbacks and `ForceReply` replies must verify `chat.id` / `@username` matches `p.chatID` so per-chat `message_id`s from other chats cannot collide with `pendingForceReplies`.
+  - **Observed in `5c8837c` ([UNREVIEWED])**: Discord `ChannelID` check, `UpdateOnDecision` after modal denial, `uidToTracked` cleanup, `discordHelloTimeout = 15s`, `validateResumeGatewayURL`, `hasSeq`, `math/rand/v2` jitter, and `presetCount`/`expiresAt` pruning; Telegram `isMatchingChat` on callbacks and `ForceReply` plus empty-text guard; DRY reuse of `human.FormatDestination`/`FormatPorts` in `llm` and removal of unused `NtfyProvider.presets`.

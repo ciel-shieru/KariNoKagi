@@ -1,0 +1,139 @@
+# Reviewer Record — `reviewer-foundation`
+
+| | |
+| :--- | :--- |
+| **Role** | Independent, adversarial security and Go 1.27 code-quality reviewer (Carbon High), read-only on the repository |
+| **Wave** | Wave 1: foundation, toolchain, supply chain, deployment manifests, harness hooks |
+| **Workers audited** | `mise-tooling`, `foundation`, `manifests-ci` |
+| **Overall status** | **Wave 1 complete.** All 3 workers approved and committed (`7ce4a34`, `65f1029`, `475f85e`) |
+| **Related docs** | [`PLAN.md`](./PLAN.md), [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md), [`PLAN-COMMENTS.md`](./PLAN-COMMENTS.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md) |
+
+---
+
+## Section 1: Review Charter, Criteria, and What to Look For
+
+This reviewer covers the base that every later package depends on: the toolchain and dependency graph, the logging and configuration layer, the CRD API contract, the Kubernetes deployment and admission manifests, the in-pod harness hook scripts, the container image, and the CI/CD supply chain. A bug here spreads to every later package, so the bar is "secure by default, fail closed at startup, nothing left implicit."
+
+### 1.1 Supply chain and toolchain integrity
+
+- **Verify every artifact you download.** A binary downloaded during setup (toolchain manager, Go, `kind`, `kubectl`) must be checked against the publisher's official checksum file (for example, `SHASUMS256.txt`) *before* it runs. Run the checksum yourself; don't take the author's word for it.
+- **Pin to immutable references, and confirm they exist.**
+  - Container base images: pin to a registry manifest/index digest (`@sha256:…`). Resolve the digest against the live registry; a placeholder digest is worse than a tag because it looks trustworthy.
+  - GitHub Actions: pin to a 40-character commit SHA with a version comment for Renovate. Check each SHA with `git ls-remote`.
+- **One source of truth for tool versions.** Local dev, CI, and release should all install tools from one declarative manifest (`mise.toml` + `jdx/mise-action`). If CI installs tools through separate installer actions, versions drift silently.
+- **Reproducible builds.** Release binaries need `-trimpath`, `-buildvcs=false`, stripped symbols, and `CGO_ENABLED=0` for static builds. Archives need deterministic metadata (`gzip -n`).
+- **Watch for build-environment traps.** For example, an ambient `CGO_ENABLED=0` makes `go test -race` fail outright, so race-test tasks must override it explicitly. Default test timeouts are too short for cluster E2E runs.
+- **Module hygiene.** Run `go mod verify` and `go mod tidy -diff` in CI. Every direct dependency must be justified in the plan's ledger. Pre-pin all imports later workers will need (CEL environment, `envtest`) so parallel workers never edit `go.mod`/`go.sum` concurrently.
+- **Least-privilege workflows.** Set `permissions: contents: read` at the top level and elevate (`id-token`, `packages`, `attestations`) only on the signing/publishing job. Use `persist-credentials: false` on checkout. Never interpolate `${{ … }}` untrusted context directly into `run:` scripts.
+- **Provenance.** Release artifacts should ship with SBOMs (SPDX/CycloneDX via `syft`), `SHA256SUMS`, and keyless Sigstore `cosign` signatures/attestations bound to image digests, not tags.
+
+### 1.2 Secret and sensitive-data handling (logging layer)
+
+- **Assume every value can be formatted.** Check secrets against every path: `%v`, `%+v`, `%#v`, `%s`, `slog.Any`, `json.Marshal`, `encoding.TextMarshaler`, error wrapping, and panic messages.
+- **The reflection trap.** Go's `fmt` does not call `String()`/`GoString()` on **unexported struct fields**; it reads the underlying kind through reflection. A secret type whose underlying kind is `string` or `[]byte` leaks in plaintext whenever it sits in an unexported field. Opaque types (for example, a struct wrapping an unexported closure) are the robust fix.
+- **Defense in depth at the handler.** Key-based `ReplaceAttr` redaction must resolve `LogValuer`s first and recurse into maps, `http.Header`, and nested `map[string]any`. It must cover synonyms (`authorization`, `token`, `jwt`, `cookie`, `set-cookie`, `api_key`, `secret`, `password`, `user_prompt`).
+- **Constant-time comparison** for any secret equality check (`crypto/subtle`).
+- **Zero-value safety.** An unset secret must behave predictably (`IsSet() == false`, empty value) and must never panic.
+
+### 1.3 Configuration correctness and fail-closed startup
+
+- **Every enum is validated.** An unknown value is a startup error, not a silent default.
+- **Cross-field invariants** (`DEFAULT_GRANT_TTL <= MAX_GRANT_TTL`, token lifetime bounds, error fallback can never be `allow`) are enforced in one `Validate()` path.
+- **Validate lazily resolved inputs at startup.** Files referenced by path (security posture files, token paths) should fail the process at boot, not on the first request.
+- **Reject partial configuration.** A notifier with a token but no channel/room, or a callback-based provider without a public base URL, fails closed.
+- **Default deny lists must actually behave as intended.** Test the *semantics* of defaults, not just their presence. A catch-all entry such as `0.0.0.0/0` in a prefix-overlap blocklist blocks *everything*, including ranges the plan explicitly requires to be allowed (CGNAT). Representation edge cases (IPv4-mapped IPv6 `::ffff:0:0/96`, NAT64 `64:ff9b::/96`) can slip past naive 4-byte vs 16-byte overlap checks.
+- **Centralize security predicates.** Put checks like `IsCIDRBlocked` in one DRY helper that every consumer calls, so they can't drift apart.
+- **Validate label/annotation domain prefixes** (`IsDNS1123Subdomain`) so domain-migration settings can't produce invalid Kubernetes keys.
+- **Logging config objects** (`LogValue()`) never prints secret fields.
+
+### 1.4 API / CRD contract
+
+- **Privacy by omission.** Fields that must never be persisted (for example, `userPrompt`) must not exist in the Go types *or* the CRD schema. Enforce this with a test.
+- **RBAC aggregation.** CRDs carrying sensitive cross-tenant metadata must not carry `aggregate-to-view`/`aggregate-to-edit` labels.
+- **Go/CRD schema parity.** A recursive test (structs, slices, pointers) checks every JSON tag against the OpenAPI schema so drift is caught.
+- **CEL `x-kubernetes-validations`** for cross-field invariants that the schema cannot express (for example, discriminator matching the populated union branch).
+- **`DeepCopy` completeness.** Copies must share no slices, maps, or pointers with the original.
+
+### 1.5 Kubernetes manifests and admission
+
+- **Admission policies must cover every write path.** A `ValidatingAdmissionPolicy` matching only `pods` misses `pods/status` and `pods/ephemeralcontainers`. Those subresources reset `spec` but **not** `metadata.labels`, so labels stay mutable through them.
+- **CEL null-safety.** Every `object.metadata.labels` / `oldObject.metadata.labels` access is guarded with `has()`. A runtime CEL error under `failurePolicy: Fail` denies every pod in the cluster, so correctness and availability are both at stake.
+- **Webhook scoping.** Use `namespaceSelector`/`objectSelector` so system and controller pods never call the webhook (no bootstrap deadlock), plus `failurePolicy: Fail`, `sideEffects: None`, and an explicit `reinvocationPolicy`.
+- **PKI for HA rotation.** A self-signed leaf with `rotationPolicy: Always` has no stable trust anchor. Replicas mid-rotation reject each other, and the webhook `caBundle` goes stale. Use a 2-tier CA (bootstrap self-signed issuer → CA certificate → CA issuer → leaf). Key usages must match the key algorithm: `keyEncipherment` is RSA-only (RFC 5480).
+- **Workload hardening.** Use restricted Pod Security Standards, `runAsNonRoot`, a fixed non-root UID/GID, `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, a RAM-backed `/tmp`, and minimal secret file modes.
+- **HA posture.** Use `replicas >= 2`, `maxUnavailable: 0`, pod anti-affinity/topology spread, a PDB, a headless peer service with `publishNotReadyAddresses: false`, and TLS SANs that cover the per-pod peer DNS names.
+- **RBAC least privilege.** No wildcards, no cluster-wide `secrets` reads, and namespace-scoped `Role`s for leases, endpoint slices, and events.
+
+### 1.6 In-pod harness hook scripts (shell / TS / Python)
+
+- **Strict shell mode.** Use `set -euo pipefail`, `inherit_errexit`, and `umask 077`, and require `shellcheck` to be clean.
+- **Untrusted identifiers.** Sanitize session IDs with an allowlist, rejecting `/`, `\`, `..`, leading dots, and shell metacharacters. Check for symlinks, ownership, and directory-instead-of-file at staging paths, and use `mv -T` so a pre-created directory can't capture the file.
+- **No injection.** Build JSON with `jq --arg/--rawfile`, never by string interpolation.
+- **No token exposure.** Bearer tokens never appear on argv (`/proc/<pid>/cmdline`). Pass them via fd/`--config` or a file.
+- **Least data egress.** The user prompt is read and sent *only* for the single tool that needs it.
+- **Reserved field smuggling.** Hooks must reject model-supplied reserved fields (for example, `_attestation_id`) before any network call. In hash-matching harnesses the model's input reaches the server verbatim.
+- **Lifecycle hooks fail closed.** If a session-end/turn-end event carries an unrecognized or missing session ID, the hook must error. It must not return silently, because that leaves prompts on disk and grants active. Check that event-type filtering happens *before* the ID check, and that every payload shape the harness can send is handled.
+- **Runtime-tested.** Every hook path is exercised end-to-end against a mock server, including non-shell plugins (Node/TS, Python).
+
+### 1.7 Go 1.27 code quality and testing standards
+
+- Use modern stdlib (`log/slog`, `net/netip`, `slices`, `maps`, method/path `ServeMux`). Keep code DRY and idempotent.
+- Write tests first. Tests must be deterministic and run under `-race -shuffle=on`, with no network access and no live cluster.
+- Run `go vet`, `golangci-lint`, and `govulncheck` clean.
+- **Commit hygiene in a shared working tree.** Use path-scoped commits only (`git add -- <owned paths>`), never `git add -A`/`.`/`commit -a`, one commit per approved worker, and no pushes unless asked.
+
+---
+
+## Section 2: Audits and Findings So Far
+
+### 2.1 Worker `mise-tooling` — `mise.toml`
+
+| Round | Board refs | Outcome |
+| :--- | :--- | :--- |
+| Round 1 | `#5` submission → `#7` changes requested | 3 findings |
+| Round 2 | `#8` fixes → `#9` **approved** | Committed `7ce4a34` (`#10`) |
+
+**Verified on submission:** The `mise v2026.12.19` binary SHA-256 (`0ac81ba5…`) matches the official `SHASUMS256.txt` entry, and the extracted tarball hash is `7fee46c8…`. `jdx/mise-action@a5ec3d50…` (`v5.7.1`) was confirmed with `git ls-remote`. All tools resolve under `~/.local/share/mise/installs`.
+
+| # | Severity | Scope | Root cause and failure mode | Required fix | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| F-1 | Medium | `mise.toml` `[tools]`, `[tasks.test-hooks]` | It wasn't really the single source of truth: `shellcheck`, `syft`, and `cosign` were missing, so CI/release would drift onto separate installer actions. The security-critical bash hooks had no static analysis. | Pin `shellcheck 0.12.0`, `syft 1.58.0`, `cosign 3.1.7`, and run `shellcheck` before `test_hooks.sh`. | **Verified fixed and approved** (`7ce4a34`) |
+| F-2 | Medium | `[tasks.test]`, `[tasks.e2e]` | `go test -race` fails outright under an ambient `CGO_ENABLED=0` (common in CI and containers). E2E would flake on the 10-minute default timeout. | `env = { CGO_ENABLED = "1" }` on the race tasks; `-timeout=20m` on e2e. | **Verified fixed and approved** (`7ce4a34`) |
+| F-3 | Low | `[tasks.build]` | Without `-buildvcs=false`, VCS metadata made binaries depend on the worktree, which broke reproducibility (`PLAN.md` §10.3). | Add `-buildvcs=false`. | **Verified fixed and approved** (`7ce4a34`) |
+
+### 2.2 Worker `manifests-ci` — `deploy/base/**`, `deploy/hooks/**`, `Dockerfile`, `.github/workflows/**`
+
+| Round | Board refs | Outcome |
+| :--- | :--- | :--- |
+| Round 1 | `#11` submission → `#13` changes requested | 5 findings (4 High, 1 Minor) |
+| Round 2 | `#15` fixes → `#17` **approved** | Committed `65f1029` (`#18`) |
+
+**Verified on submission:** Both multi-arch OCI index digests (`golang:1.27-bookworm@sha256:d5451473…`, `distroless/static-debian12:nonroot@sha256:afa5c872…`) were checked against the live Docker Hub and GCR registries. All 8 action SHAs were confirmed with `git ls-remote`. Also checked: top-level `contents: read`, no `${{ }}` script injection, restricted PSS namespace, least-privilege RBAC (no `secrets`, no wildcards, no aggregation), PDB, services, webhook selectors, `shellcheck` clean, fd-3 token passing.
+
+| # | Severity | Scope | Root cause and failure mode | Required fix | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| F-1 | **High** | `deploy/base/cert-manager.yaml` | The leaf was issued directly by a `selfSigned` issuer with `rotationPolicy: Always`, so `ca.crt == tls.crt` and there was no stable CA. During the 60–90s kubelet Secret propagation skew across replicas, peers reject each other on `:8444` (`unknown authority`) and the `failurePolicy: Fail` webhook blocks pod admission. ECDSA keys were also paired with `key encipherment`, which RFC 5480 reserves for RSA. | Use a 2-tier ECDSA P-256 PKI: bootstrap self-signed `Issuer` → `isCA` root `Certificate` (`digital signature, cert sign, crl sign`) → CA `Issuer` → leaf (`server auth, digital signature`). | **Verified fixed and approved** (`65f1029`) |
+| F-2 | **High** | `deploy/base/validatingadmissionpolicy.yaml` | The VAP matched only `pods`. `pods/status` and `pods/ephemeralcontainers` updates reset `spec` but not `metadata.labels`, so a principal holding those subresource rights could rewrite `enrolled`/`pod-id` on a running pod. | Add a `resourceRules` entry for `UPDATE` on `pods/status` and `pods/ephemeralcontainers`. | **Verified fixed and approved** (`65f1029`) |
+| F-3 | **High** | `deploy/hooks/karinokagi-hook.sh` | The hook accepted model-supplied `_attestation_id` in `tool_input`. In DeepSeek hash-matching mode the model's input reaches `/mcp` verbatim, so an injected ID sends lookup down the ID path with an attacker-chosen value. Separately, a directory pre-created at the prompt path would capture `mv`'s temp file. | Fail closed (exit 2, no HTTP) if `tool_input` already has `_attestation_id`, and add a test. Guard against directories at the path and use `mv -f -T`. | **Verified fixed and approved** (`65f1029`) |
+| F-4 | **High** | `deploy/hooks/opencode-plugin.ts`, `test_hooks.sh` | `if (!sessionId) return;` ran before the `event.type` filter, and the `properties.info.id` shape (`session.deleted`) was not handled. Lifecycle events therefore failed open *silently*: the prompt stayed on disk and turn/session grants stayed active. The TS plugin had no runtime test. | Return early on unrelated events first, resolve `sessionID ?? session_id ?? info?.id ?? id`, always invoke the hook (so a missing ID throws), and run the plugin live under Node `--experimental-strip-types` in the test suite. | **Verified fixed and approved** (`65f1029`; 12/12 hook suites pass) |
+| F-5 | Minor | `.github/workflows/ci.yaml`, `Dockerfile` | CI did not detect drift between `go.mod` and `go.sum`. Container `EXPOSE` did not match the deployment ports. | Add `go mod tidy -diff` after `go mod verify`, and `EXPOSE 8080 8081 8082 8443 8444`. | **Verified fixed and approved** (`65f1029`) |
+
+### 2.3 Worker `foundation` — `PLAN.md`, `go.mod`/`go.sum`, `internal/tools`, `internal/logging`, `internal/config`, `api/v1alpha1`, `deploy/crds`
+
+| Round | Board refs | Outcome |
+| :--- | :--- | :--- |
+| Round 1 | `#12` submission → `#14` changes requested | 4 findings (1 Critical, 2 High, 1 Medium) |
+| Round 2 | `#16` fixes → `#19` **approved** | Committed `475f85e` (`#20`) |
+
+**Verified on submission:** `PLAN.md` is byte-identical to the uploaded original. The unmanaged Go install was removed, leaving `mise` as the only toolchain. `verify`, `tidy -diff`, `lint`, `vulncheck`, and `-race` tests are green on Go 1.27.5. There are no `userPrompt` fields and no aggregation labels, the status subresource and 7 printer columns are present, and `DeepCopy` shares no memory with the original.
+
+| # | Severity | Scope | Root cause and failure mode | Required fix | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| F-1 | **Critical** | `internal/config/config.go` (`DefaultBlockedCIDRs`), `config_test.go` | (a) Literal `0.0.0.0/0` and `::/0` in the overlap blocklist rejected *every* address, including CGNAT `100.64.0.0/10` (explicitly required) and public IPs. The test hid this with a `continue` workaround. (b) `::ffff:169.254.169.254/128` and `64:ff9b::a9fe:a9fe/128` do not `Overlaps()` the 4-byte IPv4 ranges in `net/netip`, which bypassed the metadata and RFC1918 blocks. | Remove `0.0.0.0/0` and `::/0` (default routes are still caught by the minimum prefix lengths and by RFC1918/loopback overlap). Add `::ffff:0:0/96` and `64:ff9b::/96`. Centralize `(*Config).IsCIDRBlocked` with an `Is4In6()` unmap re-check. Delete the workaround and test the allowed/blocked matrix directly. | **Verified fixed and approved** (`475f85e`) |
+| F-2 | **High** | `internal/logging/logging.go` | `type Secret string` leaked in plaintext under `%v/%+v/%#v` whenever it sat in an *unexported* struct field, because `fmt` reads it through reflection. `slog.Any` maps and `http.Header` bypassed key redaction. | Make `Secret` an opaque closure-backed struct (`NewSecret`, `ConstantTimeEqual`). Call `Resolve()` before redaction, add `jwt` and `cookie`, and recursively scrub maps and headers. | **Verified fixed and approved** (`475f85e`) |
+| F-3 | **High** | `internal/config/config.go` | `PeerTokenPath` was missing for `:8444` peer auth. Domain prefixes were not validated. A missing posture file failed on the first request instead of at startup. `ntfy`/`pushover` were allowed without a `PUBLIC_BASE_URL`. | Add `PEER_TOKEN_PATH`, `IsDNS1123Subdomain` on the domain and legacy prefixes, eager `ResolveLLMSecurityPosture()`, and require `PUBLIC_BASE_URL` for callback-based providers. | **Verified fixed and approved** (`475f85e`) |
+| F-4 | Medium | `internal/tools/deps.go`, CRD YAML, `networkaccessrequest_test.go` | Wave 2 CEL tests would have needed `go.mod` edits. The CRD had no `destinationType` ↔ branch consistency rule. The parity test did not recurse into nested types. | Pin `k8s.io/apiserver/pkg/cel/environment` and `controller-runtime/pkg/envtest`, add a CRD `x-kubernetes-validations` rule on `spec`, and make the schema parity test recursive. | **Verified fixed and approved** (`475f85e`) |
+
+### 2.4 Outstanding items for this reviewer
+
+None for Wave 1. Wave 3 deliverables that touch this domain (`cmd/karinokagi/main.go` wiring, any new manifest/RBAC changes for the reconciler and MCP server, E2E workflow additions) should be routed back through these criteria.
