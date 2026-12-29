@@ -1,9 +1,9 @@
 # KariNoKagi — Engineering & Security Review Log
 
-**Last Updated:** 2026-12-29. Covers all completed Waves 1–3 commits (`7ce4a34` through `726914b`) and Wave 4 architectural updates.  
-**Companion Tracker:** [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md) · **ADRs:** [`adr/README.md`](./adr/README.md) · **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md), [`REVIEWER-W3A.md`](./REVIEWER-W3A.md), [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md)
+**Last Updated:** 2026-12-29. Covers all completed Waves 1–4 commits (`7ce4a34` through `96bebce`).  
+**Companion Tracker:** [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md) · **ADRs:** [`adr/README.md`](./adr/README.md) · **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md), [`REVIEWER-W3A.md`](./REVIEWER-W3A.md), [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md), [`REVIEWER-W4.md`](./REVIEWER-W4.md)
 
-This document records non-obvious architectural decisions, dependency/toolchain constraints, and subtle security bugs uncovered during implementation and independent adversarial security reviews (`reviewer-foundation`, `reviewer-sec`, `reviewer-core`, `reviewer-w3a`, `reviewer-final`).
+This document records non-obvious architectural decisions, dependency/toolchain constraints, and subtle security bugs uncovered during implementation and independent adversarial security reviews (`reviewer-foundation`, `reviewer-sec`, `reviewer-core`, `reviewer-w3a`, `reviewer-final`, `reviewer-w4`).
 
 ---
 
@@ -129,7 +129,15 @@ This document records non-obvious architectural decisions, dependency/toolchain 
 
 ---
 
-## 11. Wave 4: OCI Helm Chart Migration, `README.md` & ADRs
+## 11. Wave 4: OCI Helm Chart Migration, `README.md` & ADRs (`726914b`, `45b9c74`, `1aac0e0`, `96bebce`)
 
-- **Kustomize → OCI Helm Chart (`deploy/helm/`, in progress by `helm-chart`)**: Replaces `deploy/base/` and `deploy/crds/` with a production Helm chart built on `bjw-s-labs` `common` `5.5.2`, extending `common-5.5.2`'s `values.schema.json` via `$ref` composition, pinning `helm 4.3.3` in `mise.toml`, migrating CRD + VAP tests to `deploy/helm/`, and publishing keyless `cosign`-signed + SPDX-attested OCI charts in `.github/workflows/release.yaml`.
-- **Documentation & Governance Separation (`plan-docs` & `user-readme`)**: End-user onboarding and Helm OCI installation live in root `README.md`, while internal implementation plans, progress logs, reviewer records, and ADRs (`0001`–`0007`) are consolidated under `.agents/docs/`.
+- **Helm v4.3.3 `GHSA-93vf-7wpc-3qjq` External `$ref` Denial (`#89` → `96bebce`)**:
+  - Security-patched Helm `v4.3.3` and `v3.22.2` permanently block external `http(s)://`/`file://` `$ref` resolution in `values.schema.json`. To extend `bjw-s-labs/common` `5.5.2` via `$ref` without copy-pasting hundreds of lines of upstream schema into git, `deploy/helm/values.karinokagi.schema.json` (tracked in git) declares `allOf: [{"$ref": "https://raw.githubusercontent.com/bjw-s-labs/helm-charts/common-5.5.2/charts/library/common/values.schema.json"}]`, and `deploy/helm/scripts/build-schema.sh` reads `common/values.schema.json` from the `Chart.lock`-verified `charts/common-5.5.2.tgz`, asserts its `$id` matches the exact `$ref` URL, and composes an offline self-contained `deploy/helm/values.schema.json` (`#/$defs/common`). Both `charts/*.tgz` and generated `values.schema.json` are gitignored, while `.helmignore` excludes `scripts/` and `values.karinokagi.schema.json` so the packaged OCI chart ships the composed `values.schema.json`.
+- **YAML `float64` Scientific Notation on `TELEGRAM_ALLOWED_USER_IDS` (`#90` → `#91` → `96bebce`)**:
+  - YAML numbers unmarshal as `float64` in Go/Helm templates; `printf "%v"` switches to `%g` scientific notation (`1.23456789e+08`) at `>= 1e6`, crashing KariNoKagi's `[]int64` parser at startup. Fixed in `deploy/helm/templates/common.yaml` to preserve string IDs verbatim and format numeric IDs with `printf "%d" (int64 $uid)`, paired with `oneOf: [integer, string]` in `values.karinokagi.schema.json` (protecting >53-bit Telegram IDs) and a YAML `-f` regression test in `internal/admission/vap_cel_test.go`.
+- **RBAC `serviceAccount.karinokagi.forceRename` Sync, `mktemp` Mode & Clean-Checkout `helm-prepare` (`#90` → `#91` → `96bebce`)**:
+  - `deploy/helm/templates/_helpers.tpl` (`karinokagi.serviceAccountName`) now resolves `controllers.karinokagi.serviceAccount.name`, then `serviceAccount.<id>.forceRename`, then `serviceAccount.<id>.nameOverride` (via `tpl ... | lower`), preventing `ClusterRoleBinding`/`RoleBinding` from desyncing from the Deployment SA.
+  - `deploy/helm/scripts/build-schema.sh` runs `chmod 0644` on the `mktemp` output before `mv` so `values.schema.json` is never packaged as `0600` in OCI tarballs.
+  - Added fast, idempotent `[tasks.helm-prepare]` in `mise.toml` wired as `depends = ["helm-prepare"]` on `[tasks.test]` and `[tasks.e2e]` so fresh checkouts pass `mise run test` / `mise run e2e` immediately with zero repeat network hits.
+- **Documentation & Governance Separation (`45b9c74`, `1aac0e0`)**:
+  - User-facing onboarding, Japanese **仮の鍵** etymology, and verified Helm OCI + keyless `cosign` installation live in root `README.md` (`1aac0e0`), while all internal plan/progress/review records (`REVIEWER-{FOUNDATION,SEC,CORE,W3A,FINAL,W4}.md`) and ADRs (`0001`–`0007`) live under `.agents/docs/`.

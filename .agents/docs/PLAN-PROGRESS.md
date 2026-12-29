@@ -1,10 +1,10 @@
 # KariNoKagi — Implementation Progress Tracker
 
-**Last Updated:** 2026-12-29. **Phases 1–7 (Waves 1–3) are 100% complete, reviewed, and committed on local `main`.** Wave 4 (Kustomize → OCI Helm chart migration, user-facing `README.md`, `.agents/docs/` relocation, and Architecture Decision Records) is in progress.  
+**Last Updated:** 2026-12-29. **All Waves (Waves 1–4) and all 7 Phases of `PLAN.md` are 100% complete, independently reviewed, and committed on local `main`.**  
 **Source Plan:** [`PLAN.md`](./PLAN.md) (`karinokagi.jjgadgets.tech`, Go `1.27` via `mise.toml`)  
 **Engineering & Security Notes:** [`PLAN-COMMENTS.md`](./PLAN-COMMENTS.md)  
 **Architecture Decision Records:** [`adr/README.md`](./adr/README.md)  
-**Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md) · [`REVIEWER-SEC.md`](./REVIEWER-SEC.md) · [`REVIEWER-CORE.md`](./REVIEWER-CORE.md) · [`REVIEWER-W3A.md`](./REVIEWER-W3A.md) · [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md)
+**Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md) · [`REVIEWER-SEC.md`](./REVIEWER-SEC.md) · [`REVIEWER-CORE.md`](./REVIEWER-CORE.md) · [`REVIEWER-W3A.md`](./REVIEWER-W3A.md) · [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md) · [`REVIEWER-W4.md`](./REVIEWER-W4.md)
 
 ---
 
@@ -15,8 +15,8 @@
 | **Wave 1** | `mise` toolchain, Go 1.27 module lock, `slog` redaction, config, NAR CRD, initial HA manifests, VAP CEL, 6 harness hooks, rootless `Dockerfile`, CI/CD | **Completed & Approved** | `reviewer-foundation` (Carbon High) | `7ce4a34`, `65f1029`, `475f85e` |
 | **Wave 2** | Admission webhook + VAP CEL tests, identity/attestation/peer RAM (`:8444`), 3 policy backends + 5-stage validator, LLM + human review + 6 notifiers | **Completed & Approved** | `reviewer-sec`, `reviewer-core` (Carbon High) | `029d633`, `3ae36ce`, `5ac1136`, `5c8837c` |
 | **Wave 3A** | NAR lifecycle reconciler, orphan/expiry sweeper, stateless Streamable-HTTP MCP server (5 tools) & lifecycle HTTP endpoints | **Completed & Approved** | `reviewer-w3a` (Neon High) | `61acf5a`, `beff99d` |
-| **Wave 3B** | `cmd/karinokagi` active-active HA entrypoint, `.gitignore`, multi-replica + hook + `kind` E2E suites, `go mod tidy` direct-import promotion | **Completed & Approved** | `reviewer-final` (Neon High) | `c64e1c2`, `864f2e3`, `726914b` |
-| **Wave 4** | OCI Helm chart (`deploy/helm/` on `bjw-s-labs/common` `5.5.2`, removing Kustomize `deploy/base` & `deploy/crds`), user `README.md`, `.agents/docs/` relocation & ADRs | **In Progress / Pending Review** | `reviewer-w4` (Neon High) | `726914b` (`go.mod`); remaining Wave 4 commits pending `reviewer-w4` approval |
+| **Wave 3B** | `cmd/karinokagi` active-active HA entrypoint, `.gitignore`, multi-replica + hook + `kind` E2E suites | **Completed & Approved** | `reviewer-final` (Neon High) | `c64e1c2`, `864f2e3` |
+| **Wave 4** | `go mod tidy` promotion, `.agents/docs/` relocation & ADRs, user-facing `README.md`, OCI Helm chart (`deploy/helm/` on `bjw-s-labs/common` `5.5.2`, removing Kustomize `deploy/base` & `deploy/crds`) + OCI `cosign` release | **Completed & Approved** | `reviewer-w4` (Neon High) | `726914b`, `45b9c74`, `1aac0e0`, `96bebce` |
 
 ---
 
@@ -38,7 +38,10 @@
 | `beff99d` | `feat(controller): implement NetworkAccessRequest reconciler, lifecycle revoker, and orphan sweeper` | `controller` | **Approved** (`reviewer-w3a`, `#60`/`#62`) |
 | `c64e1c2` | `feat(cmd): wire KariNoKagi active-active HA controller entrypoint and HTTP/webhook servers` | `app-cmd` | **Approved** (`reviewer-final`, `#71`/`#76`) |
 | `864f2e3` | `test(e2e): add active-active multi-replica, hook, and kind Kubernetes E2E test suites` | `e2e-suite` | **Approved** (`reviewer-final`, `#74`/`#76`) |
-| `726914b` | `chore(deps): run go mod tidy to promote direct imports in go.mod` | `plan-docs` | Promotes 3 already-pinned deps caught in `#76`; pending `reviewer-w4` check |
+| `726914b` | `chore(deps): run go mod tidy to promote direct imports in go.mod` | `plan-docs` | **Approved** (`reviewer-w4`, `#83`/`#94`) |
+| `45b9c74` | `docs(agents): relocate plan/review docs to .agents/docs and add ADRs` | `plan-docs` | **Approved** (`reviewer-w4`, `#83`/`#94`) |
+| `1aac0e0` | `docs(readme): add user-facing overview, Helm OCI installation guide, and attributions` | `user-readme` | **Approved** (`reviewer-w4`, `#87`/`#94`) |
+| `96bebce` | `feat(helm,ci): migrate Kustomize manifests to bjw-s-labs common OCI Helm chart` | `helm-chart` | **Approved** (`reviewer-w4`, `#92`/`#94`) |
 
 ---
 
@@ -46,24 +49,24 @@
 
 | Phase | `PLAN.md` §12 Deliverable | Status | Owner(s) | Reviewer Sign-Off | Commit SHA(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Phase 1** | Module bootstrap (Go 1.27), `mise.toml`, `slog` JSON redaction, env + `pflag` config, `api/v1alpha1` NAR CRD | **Completed** | `mise-tooling`, `foundation` | `reviewer-foundation` Approved (`#9`, `#19`) | `7ce4a34`, `475f85e`, `726914b` |
-| **Phase 2** | 4-layer admission (`/mutate-pod` + VAP CEL tests) & caller identity / out-of-band attestation / `:8444` peer RAM | **Completed** | `admission`, `identity-peer` | `reviewer-sec` Approved (`#38`, `#47`) | `029d633`, `3ae36ce` |
-| **Phase 3** | 3 policy backends (`kubernetes`, `cilium`, `kube-network-policies`) & 5-stage deterministic pre-review validator | **Completed** | `policy-validation` | `reviewer-core` Approved (`#48`) | `5ac1136` |
-| **Phase 4** | Leader-elected NAR reconciler, TTL/turn/session/pod-delete revocation, `REVIEW_TIMEOUT`, `AUDIT_RETENTION` GC, orphan sweeper | **Completed** | `controller` | `reviewer-w3a` Approved (`#60`/`#62`) | `beff99d` |
-| **Phase 5** | LLM auto-reviewer (Chat Completions & Responses API), signed HTML review card + callbacks, 6 notification providers | **Completed** | `review-engine` | `reviewer-core` Approved (`#48`) | `5c8837c` |
+| **Phase 1** | Module bootstrap (Go 1.27), `mise.toml`, `slog` JSON redaction, env + `pflag` config, `api/v1alpha1` NAR CRD | **Completed** | `mise-tooling`, `foundation`, `plan-docs` | `reviewer-foundation` (`#9`, `#19`), `reviewer-w4` (`#83`) | `7ce4a34`, `475f85e`, `726914b` |
+| **Phase 2** | 4-layer admission (`/mutate-pod` + VAP CEL tests) & caller identity / out-of-band attestation / `:8444` peer RAM | **Completed** | `admission`, `identity-peer` | `reviewer-sec` (`#38`, `#47`) | `029d633`, `3ae36ce` |
+| **Phase 3** | 3 policy backends (`kubernetes`, `cilium`, `kube-network-policies`) & 5-stage deterministic pre-review validator | **Completed** | `policy-validation` | `reviewer-core` (`#48`) | `5ac1136` |
+| **Phase 4** | Leader-elected NAR reconciler, TTL/turn/session/pod-delete revocation, `REVIEW_TIMEOUT`, `AUDIT_RETENTION` GC, orphan sweeper | **Completed** | `controller` | `reviewer-w3a` (`#60`/`#62`) | `beff99d` |
+| **Phase 5** | LLM auto-reviewer (Chat Completions & Responses API), signed HTML review card + callbacks, 6 notification providers | **Completed** | `review-engine` | `reviewer-core` (`#48`) | `5c8837c` |
 | **Phase 6** | Stateless Streamable-HTTP MCP server (5 tools + dynamic `MAX_GRANT_TTL` schema), multi-replica watch wakeup, & 6 harness hooks | **Completed** | `manifests-ci` (hooks), `mcp-server` | `reviewer-foundation` (`#17`), `reviewer-w3a` (`#58`/`#62`) | `65f1029`, `61acf5a` |
-| **Phase 7** | HA manifests, rootless digest-pinned `Dockerfile`, SHA-pinned CI/CD, `cmd/karinokagi` entrypoint, full Unit + E2E verification | **Completed** (Wave 4 upgrading Kustomize → OCI Helm chart) | `manifests-ci`, `app-cmd`, `e2e-suite` | `reviewer-foundation` (`#17`), `reviewer-final` (`#71`, `#74`, `#76`) | `65f1029`, `c64e1c2`, `864f2e3` |
+| **Phase 7** | HA OCI Helm chart (`deploy/helm/`), rootless digest-pinned `Dockerfile`, SHA-pinned CI/CD + keyless `cosign` OCI signing, `cmd/karinokagi`, `README.md`, ADRs, full Unit + E2E verification | **Completed** | `manifests-ci`, `app-cmd`, `e2e-suite`, `helm-chart`, `user-readme`, `plan-docs` | `reviewer-foundation` (`#17`), `reviewer-final` (`#76`), `reviewer-w4` (`#94`) | `65f1029`, `c64e1c2`, `864f2e3`, `45b9c74`, `1aac0e0`, `96bebce` |
 
 ---
 
-## 4. Detailed Subsystem Tracker (`PLAN.md` §§1–11)
+## 4. Detailed Subsystem Tracker (`PLAN.md` §§1–11 + Wave 4)
 
 ### 4.1 Toolchain, Module Lock, Logging & Configuration (`PLAN.md` §§1.2, 9, 10.2)
 
 | Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `mise` toolchain & tasks (`go 1.27.5`, `golangci-lint 2.16.0`, `govulncheck v1.11.0`, `kind v0.33.0`, `kubectl v1.38.0`, `shellcheck 0.12.0`, `syft 1.58.0`, `cosign v3.1.7`; `helm 4.3.3` being added in Wave 4) | `mise.toml` | **Completed** (Wave 4 adding `helm` + `helm-lint`) | `mise-tooling` (`helm-chart` in Wave 4) | `reviewer-foundation` (`#9`); Wave 4 pending `reviewer-w4` | `7ce4a34` |
-| Go 1.27 module & 8 approved dependency families (`k8s.io v0.37.4`, `controller-runtime v0.25.3`, `cilium v1.20.6`, `network-policy-api v0.3.1`, `go-sdk v1.9.1`, `coder/websocket v1.8.17`, `caarlos0/env/v11`, `pflag`) | `go.mod`, `go.sum`, `internal/tools/deps.go` | **Completed** | `foundation`, `plan-docs` (`go mod tidy`) | `reviewer-foundation` (`#19`), `reviewer-final` (`#76`) | `verify` & `go mod tidy -diff` clean; `475f85e`, `726914b` |
+| `mise` toolchain & tasks (`go 1.27.5`, `golangci-lint 2.16.0`, `govulncheck v1.11.0`, `kind v0.33.0`, `kubectl v1.38.0`, `shellcheck 0.12.0`, `syft 1.58.0`, `cosign v3.1.7`, `helm 4.3.3`; `[tasks.helm-prepare]` + `[tasks.helm-lint]`) | `mise.toml` | **Completed** | `mise-tooling`, `helm-chart` | `reviewer-foundation` (`#9`), `reviewer-w4` (`#92`) | All 9 tools & tasks verified; `7ce4a34`, `96bebce` |
+| Go 1.27 module & 8 approved dependency families (`k8s.io v0.37.4`, `controller-runtime v0.25.3`, `cilium v1.20.6`, `network-policy-api v0.3.1`, `go-sdk v1.9.1`, `coder/websocket v1.8.17`, `caarlos0/env/v11`, `pflag`) | `go.mod`, `go.sum`, `internal/tools/deps.go` | **Completed** | `foundation`, `plan-docs` | `reviewer-foundation` (`#19`), `reviewer-w4` (`#83`) | `verify` & `go mod tidy -diff` clean; `475f85e`, `726914b` |
 | Structured JSON `slog` + closure-backed `Secret` + map/`http.Header` scrubbing | `internal/logging/**` | **Completed** | `foundation` | `reviewer-foundation` (`#19`) | `-race -shuffle=on` PASS; `475f85e` |
 | Env-first + `pflag` config, domain migration helpers, fail-closed `Validate()`, `IsCIDRBlocked()` | `internal/config/**` | **Completed** | `foundation` | `reviewer-foundation` (`#19`) | `-race -shuffle=on` PASS; `475f85e` |
 
@@ -71,70 +74,69 @@
 
 | Layer / Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Layer 1: `MutatingWebhookConfiguration` & cluster-wide VAP CEL (incl. `pods/status` & `pods/ephemeralcontainers`) | `deploy/base/` → migrating to `deploy/helm/templates/` in Wave 4 | **Completed** (Wave 4 Helm migration) | `manifests-ci` (`helm-chart` in Wave 4) | `reviewer-foundation` (`#17`); Wave 4 pending `reviewer-w4` | `65f1029` |
-| Layers 1 & 4: `/mutate-pod` (`PodMutator`, `NewHTTPHandler`), strict JSON anti-smuggling (`strict_json.go`), UUIDv4 `pod-id`, mount/device collision fail-close, split-trust mounts, real K8s CEL tests | `internal/admission/**` | **Completed** | `admission` | `reviewer-sec` Approved (`#47`) | `-race -shuffle=on` PASS (85.7%); `3ae36ce` |
-| Layer 2: namespace gate & `AUTHORIZED_SUBJECTS` allowlist | VAP, `internal/config`, `internal/identity` | **Completed** | `manifests-ci`, `foundation`, `identity-peer` | Approved (`#17`, `#19`, `#38`) | `65f1029`, `475f85e`, `029d633` |
-| Layer 3: server-side `TokenReview` UID→`pod-id` binding (cached + direct `APIReader` fallback) | `internal/identity/identity.go` | **Completed** | `identity-peer` | `reviewer-sec` Approved (`#38`) | `-race -shuffle=on` PASS (82.1%); `029d633` |
+| Layer 1: `MutatingWebhookConfiguration` & cluster-wide VAP CEL (incl. `pods/status` & `pods/ephemeralcontainers`) | `deploy/helm/templates/{mutatingwebhook,validatingadmissionpolicy}.yaml` | **Completed** | `manifests-ci` → `helm-chart` | `reviewer-foundation` (`#17`), `reviewer-w4` (`#92`) | Rendered & CEL-verified via `helm template`; `65f1029`, `96bebce` |
+| Layers 1 & 4: `/mutate-pod` (`PodMutator`, `NewHTTPHandler`), strict JSON anti-smuggling (`strict_json.go`), UUIDv4 `pod-id`, mount/device collision fail-close, split-trust mounts, real K8s CEL + Helm rendering tests | `internal/admission/**` | **Completed** | `admission`, `helm-chart` (test migration) | `reviewer-sec` (`#47`), `reviewer-w4` (`#92`) | `-race -shuffle=on` PASS; `3ae36ce`, `96bebce` |
+| Layer 2: namespace gate & `AUTHORIZED_SUBJECTS` allowlist | VAP, `internal/config`, `internal/identity` | **Completed** | `manifests-ci`, `foundation`, `identity-peer`, `helm-chart` | Approved (`#17`, `#19`, `#38`, `#92`) | `65f1029`, `475f85e`, `029d633`, `96bebce` |
+| Layer 3: server-side `TokenReview` UID→`pod-id` binding (cached + direct `APIReader` fallback) | `internal/identity/identity.go` | **Completed** | `identity-peer` | `reviewer-sec` (`#38`) | `-race -shuffle=on` PASS (82.1%); `029d633` |
 
 ### 4.3 Caller Identity, Attestation & Active-Active `:8444` Peer RAM (`PLAN.md` §§2.2, 4, 11.3)
 
 | Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| RFC 8785 JCS canonicalizer (unpaired-surrogate rejection), 5-tool normalizer, single-use `MemoryStore` + non-destructive `HashInspector`, RAM-only `PromptStore` | `internal/attest/**` | **Completed** | `identity-peer` | `reviewer-sec` Approved (`#38`) | `-race -shuffle=on` PASS (82.8%); `029d633` |
-| `EndpointSlice` discovery (SSRF-filtered), TLS 1.3 `CertReloader` (DNS-SAN-only + CA hot rotation), peer `TokenReview` cache, `:8444` server/client (`inspect-hash`, `pop-attestation`, `prompt`) | `internal/peer/**` | **Completed** | `identity-peer` | `reviewer-sec` Approved (`#38`) | `-race -shuffle=on` PASS (73.9%); `029d633` |
-| `VerifiedCaller`, `Resolver`, `OutOfBandHookAttestor` (`POST /api/v1/attest` + 2-phase `ResolveMCPCall`) | `internal/identity/**` | **Completed** | `identity-peer` | `reviewer-sec` Approved (`#38`) | `-race -shuffle=on` PASS (82.1%); `029d633` |
+| RFC 8785 JCS canonicalizer (unpaired-surrogate rejection), 5-tool normalizer, single-use `MemoryStore` + non-destructive `HashInspector`, RAM-only `PromptStore` | `internal/attest/**` | **Completed** | `identity-peer` | `reviewer-sec` (`#38`) | `-race -shuffle=on` PASS (82.8%); `029d633` |
+| `EndpointSlice` discovery (SSRF-filtered), TLS 1.3 `CertReloader` (DNS-SAN-only + CA hot rotation), peer `TokenReview` cache, `:8444` server/client (`inspect-hash`, `pop-attestation`, `prompt`) | `internal/peer/**` | **Completed** | `identity-peer` | `reviewer-sec` (`#38`) | `-race -shuffle=on` PASS (73.9%); `029d633` |
+| `VerifiedCaller`, `Resolver`, `OutOfBandHookAttestor` (`POST /api/v1/attest` + 2-phase `ResolveMCPCall`) | `internal/identity/**` | **Completed** | `identity-peer` | `reviewer-sec` (`#38`) | `-race -shuffle=on` PASS (82.1%); `029d633` |
 
 ### 4.4 NetworkPolicy Backends & 5-Stage Deterministic Validator (`PLAN.md` §§6, 11.4)
 
 | Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 3 backends (`NetworkPolicy`, `CiliumNetworkPolicy` + `k8s:`-scoped selectors + `rules.dns` + `Sanitize()`, `ClusterNetworkPolicy` `v1beta1`/`v1alpha2`), `hardenedNamespaceSelector`, `ValidateLabelSelector`, dedup, 64-bit `PolicyName` | `internal/policy/**` | **Completed** | `policy-validation` | `reviewer-core` Approved (`#48`) | `-race -shuffle=on` PASS (88.7%); `5ac1136` |
-| 5-stage validator (exact Stage 1 FQDN message, Stage 2 syntax + set-duplicate rejection, Stage 3 CIDR + bidirectional glob FQDN blocklist, Stage 4 live pod check, Stage 5 `Render` + `DryRunAll`) | `internal/validation/**` | **Completed** | `policy-validation` | `reviewer-core` Approved (`#48`) | `-race -shuffle=on` PASS (94.3%); `5ac1136` |
+| 3 backends (`NetworkPolicy`, `CiliumNetworkPolicy` + `k8s:`-scoped selectors + `rules.dns` + `Sanitize()`, `ClusterNetworkPolicy` `v1beta1`/`v1alpha2`), `hardenedNamespaceSelector`, `ValidateLabelSelector`, dedup, 64-bit `PolicyName` | `internal/policy/**` | **Completed** | `policy-validation` | `reviewer-core` (`#48`) | `-race -shuffle=on` PASS (88.7%); `5ac1136` |
+| 5-stage validator (exact Stage 1 FQDN message, Stage 2 syntax + set-duplicate rejection, Stage 3 CIDR + bidirectional glob FQDN blocklist, Stage 4 live pod check, Stage 5 `Render` + `DryRunAll`) | `internal/validation/**` | **Completed** | `policy-validation` | `reviewer-core` (`#48`) | `-race -shuffle=on` PASS (94.3%); `5ac1136` |
 
 ### 4.5 `NetworkAccessRequest` CRD & Lifecycle Reconciler (`PLAN.md` §§7, 11.6)
 
 | Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| NAR Go API, `DeepCopy`, namespaced CRD YAML (7 printer columns, zero `userPrompt`, zero aggregation labels, CEL rule) | `api/v1alpha1/**`, `deploy/crds/` → `deploy/helm/crds/` in Wave 4 | **Completed** | `foundation` (`helm-chart` moves CRD) | `reviewer-foundation` (`#19`) | `-race -shuffle=on` PASS; `475f85e` |
-| Leader-elected `NARReconciler`, `LifecycleManager`, `Sweeper` (confirmed `NotFound` deletion gating, `PodRunning`+`enrolled`+`pod-id` binding, post-`NotifyAll` conflict retry, token error scrubbing, `LEGACY_DOMAIN_PREFIXES` orphan sweep) | `internal/controller/**` | **Completed** | `controller` | `reviewer-w3a` Approved (`#60`/`#62`) | `-race -shuffle=on` PASS (74.9%); `beff99d` |
+| NAR Go API, `DeepCopy`, namespaced CRD YAML (7 printer columns, zero `userPrompt`, zero aggregation labels, CEL rule) | `api/v1alpha1/**`, `deploy/helm/crds/karinokagi.jjgadgets.tech_networkaccessrequests.yaml` | **Completed** | `foundation`, `helm-chart` | `reviewer-foundation` (`#19`), `reviewer-w4` (`#92`) | `-race -shuffle=on` PASS; `475f85e`, `96bebce` |
+| Leader-elected `NARReconciler`, `LifecycleManager`, `Sweeper` (confirmed `NotFound` deletion gating, `PodRunning`+`enrolled`+`pod-id` binding, post-`NotifyAll` conflict retry, token error scrubbing, `LEGACY_DOMAIN_PREFIXES` orphan sweep) | `internal/controller/**` | **Completed** | `controller` | `reviewer-w3a` (`#60`/`#62`) | `-race -shuffle=on` PASS (74.9%); `beff99d` |
 
 ### 4.6 Review Subsystems: LLM, Human Card & 6 Notification Channels (`PLAN.md` §§8, 11.5)
 
 | Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| LLM auto-reviewer (`chat_completions` + `responses`, Unicode `Cf` & delimiter isolation, static parse errors, `content_filter` fail-close, redirect blocking) | `internal/review/llm/**` | **Completed** | `review-engine` | `reviewer-core` Approved (`#48`) | `-race -shuffle=on` PASS (81.3%); `5c8837c` |
-| Human review coordinator (256-bit constant-time token-first check, optimistic concurrency, TTL clamp, preset/custom deny) & 2-form strict-CSP HTML card + `/decide` | `internal/review/human/**` | **Completed** | `review-engine` | `reviewer-core` Approved (`#48`) | `-race -shuffle=on` PASS (76.2%); `5c8837c` |
-| 6 notifiers (`webhook`, `ntfy`, `matrix` `/sync`, `discord` Gateway WS + Select/Modal, `telegram` `getUpdates` + `ForceReply`, `pushover`) + `Dispatcher` (long-poll `Timeout: 0`, Matrix capability isolation, Discord channel/Gateway hardening, Telegram `chat.id` isolation) | `internal/review/notifier/**` | **Completed** | `review-engine` | `reviewer-core` Approved (`#48`) | `-race -shuffle=on` PASS (72.8%); `5c8837c` |
+| LLM auto-reviewer (`chat_completions` + `responses`, Unicode `Cf` & delimiter isolation, static parse errors, `content_filter` fail-close, redirect blocking) | `internal/review/llm/**` | **Completed** | `review-engine` | `reviewer-core` (`#48`) | `-race -shuffle=on` PASS (81.3%); `5c8837c` |
+| Human review coordinator (256-bit constant-time token-first check, optimistic concurrency, TTL clamp, preset/custom deny) & 2-form strict-CSP HTML card + `/decide` | `internal/review/human/**` | **Completed** | `review-engine` | `reviewer-core` (`#48`) | `-race -shuffle=on` PASS (76.2%); `5c8837c` |
+| 6 notifiers (`webhook`, `ntfy`, `matrix` `/sync`, `discord` Gateway WS + Select/Modal, `telegram` `getUpdates` + `ForceReply`, `pushover`) + `Dispatcher` | `internal/review/notifier/**` | **Completed** | `review-engine` | `reviewer-core` (`#48`) | `-race -shuffle=on` PASS (72.8%); `5c8837c` |
 
 ### 4.7 MCP Server, Lifecycle HTTP Endpoints, Harness Hooks & Entrypoint (`PLAN.md` §§4.2, 5, 10.1, 11.6)
 
 | Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 6 reference harness hooks + shared `karinokagi-hook.sh` + 12-suite test harness | `deploy/hooks/**` | **Completed** | `manifests-ci` | `reviewer-foundation` (`#17`) | `shellcheck` 0 + 12/12 PASS; `65f1029` |
-| Stateless Streamable-HTTP MCP server (5 unprefixed tools, dynamic schema, strict JSON anti-smuggling, race-free RAM prompt staging, `sync.Once` cleanup, strict `caller.PodUID` scoping) & `/api/v1/lifecycle/{turn-end,session-end}` | `internal/mcpserver/**` | **Completed** | `mcp-server` | `reviewer-w3a` Approved (`#58`/`#62`) | `-race -shuffle=on` PASS (83.9%); `61acf5a` |
-| Active-Active HA controller entrypoint (`NewScheme`, `WireManager`, cancellable `BaseContext` SSE shutdown, `:8080` `/readyz`, independent observer timeouts, `PEER_TOKEN_PATH` check, structured JSON fatal logs) | `cmd/karinokagi/**`, `.gitignore` | **Completed** | `app-cmd` | `reviewer-final` Approved (`#71`/`#76`) | `-race -shuffle=on` PASS (74.4%), `mise run build` PASS; `c64e1c2` |
+| Stateless Streamable-HTTP MCP server (5 unprefixed tools, dynamic schema, strict JSON anti-smuggling, race-free RAM prompt staging, `sync.Once` cleanup, strict `caller.PodUID` scoping) & `/api/v1/lifecycle/{turn-end,session-end}` | `internal/mcpserver/**` | **Completed** | `mcp-server` | `reviewer-w3a` (`#58`/`#62`) | `-race -shuffle=on` PASS (83.9%); `61acf5a` |
+| Active-Active HA controller entrypoint (`NewScheme`, `WireManager`, cancellable `BaseContext` SSE shutdown, `:8080` `/readyz`, independent observer timeouts, `PEER_TOKEN_PATH` check, structured JSON fatal logs) | `cmd/karinokagi/**`, `.gitignore` | **Completed** | `app-cmd` | `reviewer-final` (`#71`/`#76`) | `-race -shuffle=on` PASS (74.4%), `mise run build` PASS; `c64e1c2` |
 
 ### 4.8 Deployment, Packaging, Docs & CI/CD (`PLAN.md` §§10.1, 10.3 + Wave 4)
 
 | Component | Paths | Status | Owner | Reviewer | Verification & Commit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Rootless digest-pinned `Dockerfile` (`golang:1.27-bookworm` → `distroless/static-debian12:nonroot`, `65532:65532`) | `Dockerfile` | **Completed** | `manifests-ci` | `reviewer-foundation` (`#17`) | Digests verified live; `65f1029` |
-| OCI Helm chart on `bjw-s-labs/common` `5.5.2` + extended `values.schema.json` + OCI `cosign` sign/attest in CI/release (replacing Kustomize `deploy/base` & `deploy/crds`) | `deploy/helm/**`, `mise.toml`, `.github/workflows/**` | **In Progress — Wave 4** | `helm-chart` | Pending `reviewer-w4` | — |
-| User-facing `README.md` (Japanese 仮の鍵 explainer, overview, prerequisites, Helm OCI install, attributions) | `README.md` | **In Progress — Wave 4** | `user-readme` | Pending `reviewer-w4` | — |
-| Relocated internal plan/reviewer docs & 7 Architecture Decision Records | `.agents/docs/**`, `.agents/docs/adr/**` | **In Review — Wave 4** | `plan-docs` | Pending `reviewer-w4` | — |
+| OCI Helm chart on `bjw-s-labs/common` `5.5.2` + `$ref` schema composition (`values.karinokagi.schema.json` + `build-schema.sh`) + Kustomize removal + SHA-pinned CI/OCI `cosign` release | `deploy/helm/**`, `mise.toml`, `.github/workflows/**` | **Completed** | `helm-chart` | `reviewer-w4` (`#92`/`#94`) | `mise run helm-lint` PASS; `96bebce` |
+| User-facing `README.md` (Japanese **仮の鍵** explainer, overview, prerequisites, Helm OCI + `cosign` install guide, attributions) | `README.md` | **Completed** | `user-readme` | `reviewer-w4` (`#87`/`#94`) | Examples pass `helm template`; `1aac0e0` |
+| Internal plan/reviewer docs & 7 Architecture Decision Records | `.agents/docs/**`, `.agents/docs/adr/**` | **Completed** | `plan-docs` | `reviewer-w4` (`#83`/`#94`) | `45b9c74` (+ final Wave 4 sync) |
 
 ---
 
-## 5. Repository-Wide Verification Gate Results (`#76` + `726914b`)
+## 5. Final Repository-Wide Verification Gate Results (`#94`, `HEAD = 96bebce`)
 
 | Gate Command | Status | Verified Result |
 | :--- | :--- | :--- |
-| `mise run verify` | **PASS** | `all modules verified` |
-| `mise exec -- go mod tidy -diff` | **PASS** | Clean after `726914b` (promoted 3 already-pinned deps; zero `go.sum` drift) |
-| `mise run test` (`go test -race -shuffle=on ./...`) | **PASS** | All 15 Go packages green (`cmd/karinokagi`, `api/v1alpha1`, `internal/{admission,attest,config,controller,identity,logging,mcpserver,peer,policy,review/human,review/llm,review/notifier,validation}`) |
+| `mise run verify` + `mise exec -- go mod tidy -diff` | **PASS** | `all modules verified`, zero diff |
+| `mise run helm-lint` | **PASS** | `shellcheck`, `helm dependency build`, `build-schema.sh`, `helm lint --strict` (0 errors/warnings), `helm template` |
+| `mise run test` (`go test -race -shuffle=on ./...`) | **PASS** | All 15 Go packages green (`26.76s`), including `TestHelmChartRenderingAndSecurityInvariants` & VAP CEL tests |
 | `mise run lint` + `golangci-lint run --build-tags=e2e ./test/e2e/...` | **PASS** | `0 issues` across main and `e2e` build tags |
 | `mise run vulncheck` (`govulncheck ./...`) | **PASS** | `No vulnerabilities found.` |
 | `mise run test-hooks` | **PASS** | `shellcheck` 0 warnings + 12/12 multi-harness hook tests PASS |
-| `mise run build` | **PASS** | Static `bin/karinokagi` built cleanly (`./bin/karinokagi --help` exit `0`; `/bin/` ignored) |
-| `mise run e2e` (`-tags=e2e -race -shuffle=on`) | **PASS** | All 5 active-active/hook/guardrail/Discord/LLM E2E suites PASS (`~49.7s` total); `TestKindClusterE2E` skips cleanly when nested VM cgroup2 blocks `kubelet` (fails hard if `KIND_E2E=1`); `docker ps -a` empty |
-| `mise run helm-lint` (Wave 4) | **In Progress** | Pending Wave 4 `helm-chart` & `reviewer-w4` final gate |
+| `mise run build` | **PASS** | Static `bin/karinokagi` built cleanly (`./bin/karinokagi --help` exit `0`; `/bin/` ignored; `git status -s` clean) |
+| `mise run e2e` (`-tags=e2e -race -shuffle=on`) | **PASS** | All 5 active-active/hook/guardrail/Discord/LLM E2E suites PASS (`51.625s`); `TestKindClusterE2E` skips cleanly under nested VM cgroup2 (fails hard if `KIND_E2E=1`); `docker ps -a` empty |
