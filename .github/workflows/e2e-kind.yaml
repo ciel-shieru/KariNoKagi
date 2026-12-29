@@ -25,7 +25,7 @@ jobs:
       CERT_MANAGER_CHART_VERSION: "v1.22.0"
       E2E_IMAGE_REPO: karinokagi
       E2E_IMAGE_TAG: e2e
-      E2E_HELPER_IMAGE: public.ecr.aws/docker/library/python:3.12-alpine
+      E2E_HELPER_IMAGE: mirror.gcr.io/library/python:3.12-alpine
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
