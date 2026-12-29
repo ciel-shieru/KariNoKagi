@@ -6,7 +6,7 @@
 | **Wave** | Wave 1: foundation, toolchain, supply chain, deployment manifests, harness hooks |
 | **Workers audited** | `mise-tooling`, `foundation`, `manifests-ci` |
 | **Overall status** | **Wave 1 complete.** All 3 workers approved and committed (`7ce4a34`, `65f1029`, `475f85e`) |
-| **Related docs** | [`PLAN.md`](./PLAN.md), [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md), [`PLAN-COMMENTS.md`](./PLAN-COMMENTS.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md) |
+| **Related docs** | [`PLAN.md`](./PLAN.md), [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md), [`PLAN-COMMENTS.md`](./PLAN-COMMENTS.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md), [`REVIEWER-W3A.md`](./REVIEWER-W3A.md), [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md), [`adr/README.md`](./adr/README.md) |
 
 ---
 
