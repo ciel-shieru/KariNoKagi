@@ -1,0 +1,35 @@
+{{- $ns := .Release.Namespace -}}
+{{- $domainPrefix := include "karinokagi.domainPrefix" . -}}
+{{- $mainSvc := include "karinokagi.mainServiceName" . -}}
+KariNoKagi has been installed into namespace {{ $ns }}.
+
+1. Verify rollout, certificates, webhook, and ValidatingAdmissionPolicy:
+   kubectl -n {{ $ns }} get deployment,pods,pdb,svc
+{{- if .Values.karinokagi.certManager.enabled }}
+   kubectl -n {{ $ns }} get issuer,certificate
+{{- end }}
+{{- if .Values.karinokagi.webhook.enabled }}
+   kubectl get mutatingwebhookconfiguration {{ include "karinokagi.webhookName" . }}
+{{- end }}
+{{- if .Values.karinokagi.validatingAdmissionPolicy.enabled }}
+   kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding {{ include "karinokagi.vapName" . }}
+{{- end }}
+
+2. Enforce Kubernetes Pod Security Admission (restricted) on {{ $ns }} if not already labeled:
+   kubectl label namespace {{ $ns }} \
+     pod-security.kubernetes.io/enforce=restricted \
+     pod-security.kubernetes.io/audit=restricted \
+     pod-security.kubernetes.io/warn=restricted --overwrite
+
+3. Enroll an agent namespace and Pod:
+   kubectl label namespace <agent-namespace> {{ $domainPrefix }}/enabled=true
+   Add label `{{ $domainPrefix }}/enrolled: "true"` to agent Pod metadata and allowlist
+   `<agent-namespace>:<serviceaccount>` in `karinokagi.authorizedSubjects`.
+
+4. Point enrolled agent harnesses and MCP clients to:
+   http://{{ $mainSvc }}.{{ $ns }}.svc:8080/mcp
+{{- if empty .Values.karinokagi.authorizedSubjects }}
+
+WARNING: `karinokagi.authorizedSubjects` is currently empty. KariNoKagi fails closed on startup
+until at least one `<namespace>:<serviceaccount>` subject is allowlisted.
+{{- end }}

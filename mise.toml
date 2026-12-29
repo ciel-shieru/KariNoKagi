@@ -11,13 +11,36 @@ kubectl = "1.38.0"
 shellcheck = "0.12.0"
 syft = "1.58.0"
 cosign = "3.1.7"
+helm = "4.3.3"
 
 [tasks.verify]
 description = "Verify Go module dependencies against go.sum"
 run = "go mod verify"
 
+[tasks.helm-prepare]
+description = "Ensure Helm chart dependency tarball and composed values.schema.json are present (idempotent)"
+run = '''
+set -eu
+has_common=0
+for f in deploy/helm/charts/common-*.tgz; do
+  if [ -f "$f" ]; then
+    has_common=1
+    break
+  fi
+done
+if [ "$has_common" -eq 0 ]; then
+  helm dependency build deploy/helm
+fi
+if [ ! -f deploy/helm/values.schema.json ] || \
+   [ deploy/helm/values.karinokagi.schema.json -nt deploy/helm/values.schema.json ] || \
+   [ deploy/helm/Chart.lock -nt deploy/helm/values.schema.json ]; then
+  bash deploy/helm/scripts/build-schema.sh deploy/helm
+fi
+'''
+
 [tasks.test]
 description = "Run unit tests with race detector and randomized order"
+depends = ["helm-prepare"]
 env = { CGO_ENABLED = "1" }
 run = "go test -race -shuffle=on ./..."
 
@@ -39,8 +62,19 @@ run = [
   "bash deploy/hooks/test_hooks.sh",
 ]
 
+[tasks.helm-lint]
+description = "Build Helm chart dependencies, compose values.schema.json, lint chart, and validate rendered templates"
+run = [
+  "shellcheck deploy/helm/scripts/build-schema.sh",
+  "helm dependency build deploy/helm",
+  "bash deploy/helm/scripts/build-schema.sh deploy/helm",
+  "helm lint --strict deploy/helm",
+  "helm template karinokagi deploy/helm --namespace karinokagi >/dev/null",
+]
+
 [tasks.e2e]
 description = "Run end-to-end tests against a kind Kubernetes cluster"
+depends = ["helm-prepare"]
 env = { CGO_ENABLED = "1" }
 run = "go test -tags=e2e -race -shuffle=on -count=1 -timeout=20m -v ./test/e2e/..."
 

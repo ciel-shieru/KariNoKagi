@@ -1,0 +1,402 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Extends bjw-s-labs/helm-charts common-5.5.2 values.schema.json via $ref. deploy/helm/scripts/build-schema.sh resolves this exact $ref from the Chart.lock-verified charts/common-5.5.2.tgz into internal #/$defs/common for offline Helm v4.3.3+/v3.22.2+ (GHSA-93vf-7wpc-3qjq) and cosign-signed OCI chart compatibility.",
+  "title": "KariNoKagi Helm Chart Values",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "https://raw.githubusercontent.com/bjw-s-labs/helm-charts/common-5.5.2/charts/library/common/values.schema.json"
+    }
+  ],
+  "properties": {
+    "karinokagi": {
+      "type": "object",
+      "description": "KariNoKagi controller, admission, review, guardrail, and PKI settings.",
+      "additionalProperties": false,
+      "properties": {
+        "domainPrefix": {
+          "type": "string",
+          "description": "DNS-1123 subdomain used for labels, annotations, webhook name, and default audience.",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+          "maxLength": 253
+        },
+        "legacyDomainPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+            "maxLength": 253
+          }
+        },
+        "logLevel": {
+          "type": "string",
+          "enum": ["debug", "info", "warn", "error"]
+        },
+        "publicBaseURL": {
+          "type": "string",
+          "pattern": "^(|https?://.+)$"
+        },
+        "leaderElection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "networkPolicyKind": {
+          "type": "string",
+          "enum": ["cilium", "kubernetes", "kube-network-policies"]
+        },
+        "ciliumDnsRuleMode": {
+          "type": "string",
+          "enum": ["wildcard", "strict"]
+        },
+        "cnpApiVersion": {
+          "type": "string",
+          "enum": ["v1beta1", "v1alpha2"]
+        },
+        "cnpTier": {
+          "type": "string",
+          "enum": ["Admin", "Baseline"]
+        },
+        "cnpPriority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "allowedAudiences": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "authorizedSubjects": {
+          "type": "array",
+          "description": "Strict <namespace>:<serviceaccount> allowlist entries (no wildcards).",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?:[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+          }
+        },
+        "tokenExpirationSeconds": {
+          "type": "integer",
+          "minimum": 600,
+          "maximum": 3600
+        },
+        "tokenFileMode": {
+          "type": "integer",
+          "description": "Read-only POSIX mode (decimal: 256=0400, 288=0440, 292=0444).",
+          "enum": [256, 288, 292]
+        },
+        "attestationTTL": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s|m))+$"
+        },
+        "validityMode": {
+          "type": "string",
+          "enum": ["ttl", "turn", "session"]
+        },
+        "defaultGrantTTL": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(s|m|h))+$"
+        },
+        "maxGrantTTL": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(s|m|h))+$"
+        },
+        "auditRetention": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(s|m|h))+$"
+        },
+        "reviewMode": {
+          "type": "string",
+          "enum": ["alert", "llm"]
+        },
+        "reviewTimeout": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(s|m|h))+$"
+        },
+        "denyReasonPresets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "blockedCIDRs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "minIPv4PrefixLen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32
+        },
+        "minIPv6PrefixLen": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "blockedFQDNPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "blockedTargetNamespaces": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "existingSecret": {
+          "type": "string",
+          "description": "Name of a pre-existing Kubernetes Secret in the release namespace supplying API keys and tokens."
+        },
+        "llm": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "apiMode": {
+              "type": "string",
+              "enum": ["chat_completions", "responses"]
+            },
+            "jsonObjectFallback": {
+              "type": "boolean"
+            },
+            "baseURL": {
+              "type": "string",
+              "pattern": "^(|https?://.+)$"
+            },
+            "model": {
+              "type": "string"
+            },
+            "timeout": {
+              "type": "string",
+              "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s|m))+$"
+            },
+            "temperature": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            },
+            "securityPosture": {
+              "type": "string"
+            },
+            "securityPostureFile": {
+              "type": "string"
+            },
+            "errorFallback": {
+              "type": "string",
+              "enum": ["deny", "ask-human"]
+            }
+          }
+        },
+        "notifiers": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "webhook": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "pattern": "^(|https?://.+)$"
+                },
+                "timeout": {
+                  "type": "string",
+                  "pattern": "^([0-9]+(\\.[0-9]+)?(ms|s|m))+$"
+                }
+              }
+            },
+            "ntfy": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string",
+                  "pattern": "^(|https?://.+)$"
+                },
+                "topic": {
+                  "type": "string"
+                },
+                "username": {
+                  "type": "string"
+                },
+                "quickDenyPresetIndex": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "matrix": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "homeserverURL": {
+                  "type": "string",
+                  "pattern": "^(|https?://.+)$"
+                },
+                "roomID": {
+                  "type": "string"
+                },
+                "allowedUsers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            "discord": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "channelID": {
+                  "type": "string"
+                },
+                "allowedUserIDs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "allowedRoleIDs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            "telegram": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "chatID": {
+                  "type": "string"
+                },
+                "allowedUserIDs": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]*$"
+                      }
+                    ]
+                  }
+                }
+              }
+            },
+            "pushover": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "apiURL": {
+                  "type": "string",
+                  "pattern": "^https?://.+$"
+                }
+              }
+            }
+          }
+        },
+        "certManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "clusterDomain": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tlsSecretName": {
+              "type": "string"
+            },
+            "caDuration": {
+              "type": "string",
+              "pattern": "^([0-9]+(m|h))+$"
+            },
+            "caRenewBefore": {
+              "type": "string",
+              "pattern": "^([0-9]+(m|h))+$"
+            },
+            "certDuration": {
+              "type": "string",
+              "pattern": "^([0-9]+(m|h))+$"
+            },
+            "certRenewBefore": {
+              "type": "string",
+              "pattern": "^([0-9]+(m|h))+$"
+            }
+          }
+        },
+        "webhook": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "failurePolicy": {
+              "type": "string",
+              "enum": ["Fail"]
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30
+            },
+            "caBundle": {
+              "type": "string"
+            }
+          }
+        },
+        "validatingAdmissionPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "failurePolicy": {
+              "type": "string",
+              "enum": ["Fail"]
+            }
+          }
+        },
+        "rbac": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "create": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    }
+  }
+}

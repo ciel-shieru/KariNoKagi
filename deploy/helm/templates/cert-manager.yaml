@@ -1,0 +1,91 @@
+{{- if .Values.karinokagi.certManager.enabled }}
+{{- $ns := .Release.Namespace -}}
+{{- $mainSvc := include "karinokagi.mainServiceName" . -}}
+{{- $peerSvc := include "karinokagi.peerServiceName" . -}}
+{{- $clusterDomain := .Values.karinokagi.certManager.clusterDomain | default "cluster.local" -}}
+{{- $selfSignedIssuer := include "karinokagi.selfSignedIssuerName" . -}}
+{{- $caCert := include "karinokagi.caCertName" . -}}
+{{- $caSecret := include "karinokagi.caSecretName" . -}}
+{{- $caIssuer := include "karinokagi.caIssuerName" . -}}
+{{- $servingCert := include "karinokagi.servingCertName" . -}}
+{{- $tlsSecret := include "karinokagi.tlsSecretName" . -}}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $selfSignedIssuer }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $caCert }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls
+spec:
+  isCA: true
+  commonName: {{ $caCert }}
+  secretName: {{ $caSecret }}
+  duration: {{ .Values.karinokagi.certManager.caDuration | default "43800h" }}
+  renewBefore: {{ .Values.karinokagi.certManager.caRenewBefore | default "8760h" }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - digital signature
+    - cert sign
+    - crl sign
+  issuerRef:
+    kind: Issuer
+    name: {{ $selfSignedIssuer }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $caIssuer }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls
+spec:
+  ca:
+    secretName: {{ $caSecret }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $servingCert }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls
+spec:
+  secretName: {{ $tlsSecret }}
+  duration: {{ .Values.karinokagi.certManager.certDuration | default "2160h" }}
+  renewBefore: {{ .Values.karinokagi.certManager.certRenewBefore | default "360h" }}
+  commonName: {{ printf "%s.%s.svc" $mainSvc $ns }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - digital signature
+  # DNS SANs only (zero IP SANs) covering webhook service and headless peer mesh.
+  dnsNames:
+    - {{ printf "%s.%s.svc" $mainSvc $ns }}
+    - {{ printf "%s.%s.svc.%s" $mainSvc $ns $clusterDomain }}
+    - {{ printf "%s.%s.svc" $peerSvc $ns }}
+    - {{ printf "%s.%s.svc.%s" $peerSvc $ns $clusterDomain }}
+    - {{ printf "*.%s.%s.svc" $peerSvc $ns | quote }}
+    - {{ printf "*.%s.%s.svc.%s" $peerSvc $ns $clusterDomain | quote }}
+  issuerRef:
+    kind: Issuer
+    name: {{ $caIssuer }}
+{{- end }}

@@ -245,7 +245,7 @@ func TestDestinationSpecTypeHelper(t *testing.T) {
 func TestCRDManifestMatchesGoTypesAndSecurityInvariants(t *testing.T) {
 	t.Parallel()
 
-	crdPath := filepath.Join("..", "..", "deploy", "crds", "karinokagi.jjgadgets.tech_networkaccessrequests.yaml")
+	crdPath := filepath.Join("..", "..", "deploy", "helm", "crds", "karinokagi.jjgadgets.tech_networkaccessrequests.yaml")
 	rawYAML, err := os.ReadFile(crdPath)
 	if err != nil {
 		t.Fatalf("read CRD YAML %s: %v", crdPath, err)

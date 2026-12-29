@@ -7,13 +7,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -33,13 +39,27 @@ type loadedVAP struct {
 	binding *admissionregistrationv1.ValidatingAdmissionPolicyBinding
 }
 
+func renderHelmChart(t *testing.T, extraArgs ...string) []byte {
+	t.Helper()
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Fatalf("helm binary not found in PATH (run via 'mise run test' or 'mise exec -- go test'): %v", err)
+	}
+	chartDir := filepath.Join("..", "..", "deploy", "helm")
+	args := append([]string{"template", "karinokagi", chartDir, "--namespace", "karinokagi"}, extraArgs...)
+	cmd := exec.CommandContext(t.Context(), helmBin, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helm %v failed (ensure 'mise run helm-lint' has built dependencies): %v\nstderr:\n%s", args, err, stderr.String())
+	}
+	return stdout.Bytes()
+}
+
 func loadVAPManifest(t *testing.T) loadedVAP {
 	t.Helper()
-	manifestPath := filepath.Join("..", "..", "deploy", "base", "validatingadmissionpolicy.yaml")
-	data, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", manifestPath, err)
-	}
+	data := renderHelmChart(t, "--show-only", "templates/validatingadmissionpolicy.yaml")
 
 	var out loadedVAP
 	dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
@@ -72,15 +92,15 @@ func loadVAPManifest(t *testing.T) loadedVAP {
 			}
 			out.binding = &b
 		default:
-			t.Fatalf("unexpected kind %q in %s", meta.Kind, manifestPath)
+			t.Fatalf("unexpected kind %q in rendered ValidatingAdmissionPolicy template", meta.Kind)
 		}
 	}
 
 	if out.policy == nil {
-		t.Fatal("ValidatingAdmissionPolicy not found in manifest")
+		t.Fatal("ValidatingAdmissionPolicy not found in rendered Helm chart")
 	}
 	if out.binding == nil {
-		t.Fatal("ValidatingAdmissionPolicyBinding not found in manifest")
+		t.Fatal("ValidatingAdmissionPolicyBinding not found in rendered Helm chart")
 	}
 	return out
 }
@@ -577,4 +597,431 @@ func TestMutatorOutputSatisfiesVAP(t *testing.T) {
 	if allowed, _ := evaluateVAP(t, evaluator, k8sadmission.Create, "", patched, nil, disabledNS); allowed {
 		t.Fatal("mutated enrolled pod must still be denied by VAP in non-enabled namespace")
 	}
+}
+
+func TestHelmChartRenderingAndSecurityInvariants(t *testing.T) {
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Fatalf("helm binary not found in PATH: %v", err)
+	}
+	chartDir := filepath.Join("..", "..", "deploy", "helm")
+
+	// 1. Strict helm lint must pass.
+	lintCmd := exec.CommandContext(t.Context(), helmBin, "lint", "--strict", chartDir)
+	if out, err := lintCmd.CombinedOutput(); err != nil {
+		t.Fatalf("helm lint --strict failed: %v\n%s", err, string(out))
+	}
+
+	// 2. Composed JSON Schema must reject BOTH invalid karinokagi.* AND invalid common.* values.
+	invalidCases := []struct {
+		name    string
+		setFlag string
+	}{
+		{name: "invalid networkPolicyKind", setFlag: "karinokagi.networkPolicyKind=invalid"},
+		{name: "fail-open webhook failurePolicy", setFlag: "karinokagi.webhook.failurePolicy=Ignore"},
+		{name: "fail-open VAP failurePolicy", setFlag: "karinokagi.validatingAdmissionPolicy.failurePolicy=Ignore"},
+		{name: "forbidden llm errorFallback=allow", setFlag: "karinokagi.llm.errorFallback=allow"},
+		{name: "invalid bjw-s common defaultPodOptionsStrategy", setFlag: "defaultPodOptionsStrategy=invalid"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), helmBin, "template", "karinokagi", chartDir, "--namespace", "karinokagi", "--set", tc.setFlag)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected helm template with --set %s to fail schema validation, but succeeded:\n%s", tc.setFlag, string(out))
+			}
+		})
+	}
+
+	// 3. Render full chart with existingSecret + authorizedSubjects and verify every rendered object.
+	rendered := renderHelmChart(t,
+		"--set", "karinokagi.existingSecret=knk-secrets",
+		"--set", "karinokagi.authorizedSubjects={agents:openclaw}",
+	)
+
+	var (
+		deployment  *appsv1.Deployment
+		mainSvc     *corev1.Service
+		peerSvc     *corev1.Service
+		pdb         *policyv1.PodDisruptionBudget
+		sa          *corev1.ServiceAccount
+		clusterRole *rbacv1.ClusterRole
+		crb         *rbacv1.ClusterRoleBinding
+		role        *rbacv1.Role
+		rb          *rbacv1.RoleBinding
+		webhook     *admissionregistrationv1.MutatingWebhookConfiguration
+		vap         *admissionregistrationv1.ValidatingAdmissionPolicy
+		vapBinding  *admissionregistrationv1.ValidatingAdmissionPolicyBinding
+		issuers     []*unstructured.Unstructured
+		certs       []*unstructured.Unstructured
+	)
+
+	dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(rendered), 4096)
+	for {
+		var raw runtime.RawExtension
+		if err := dec.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatalf("decode rendered Helm YAML: %v", err)
+		}
+		if len(bytes.TrimSpace(raw.Raw)) == 0 {
+			continue
+		}
+		var meta metav1.TypeMeta
+		if err := k8syaml.Unmarshal(raw.Raw, &meta); err != nil {
+			t.Fatalf("unmarshal TypeMeta: %v", err)
+		}
+		switch meta.Kind {
+		case "Deployment":
+			var obj appsv1.Deployment
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal Deployment: %v", err)
+			}
+			deployment = &obj
+		case "Service":
+			var obj corev1.Service
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal Service: %v", err)
+			}
+			if obj.Spec.ClusterIP == corev1.ClusterIPNone {
+				peerSvc = &obj
+			} else {
+				mainSvc = &obj
+			}
+		case "PodDisruptionBudget":
+			var obj policyv1.PodDisruptionBudget
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal PDB: %v", err)
+			}
+			pdb = &obj
+		case "ServiceAccount":
+			var obj corev1.ServiceAccount
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal ServiceAccount: %v", err)
+			}
+			sa = &obj
+		case "ClusterRole":
+			var obj rbacv1.ClusterRole
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal ClusterRole: %v", err)
+			}
+			clusterRole = &obj
+		case "ClusterRoleBinding":
+			var obj rbacv1.ClusterRoleBinding
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal ClusterRoleBinding: %v", err)
+			}
+			crb = &obj
+		case "Role":
+			var obj rbacv1.Role
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal Role: %v", err)
+			}
+			role = &obj
+		case "RoleBinding":
+			var obj rbacv1.RoleBinding
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal RoleBinding: %v", err)
+			}
+			rb = &obj
+		case "MutatingWebhookConfiguration":
+			var obj admissionregistrationv1.MutatingWebhookConfiguration
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal MutatingWebhookConfiguration: %v", err)
+			}
+			webhook = &obj
+		case "ValidatingAdmissionPolicy":
+			var obj admissionregistrationv1.ValidatingAdmissionPolicy
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal ValidatingAdmissionPolicy: %v", err)
+			}
+			vap = &obj
+		case "ValidatingAdmissionPolicyBinding":
+			var obj admissionregistrationv1.ValidatingAdmissionPolicyBinding
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal ValidatingAdmissionPolicyBinding: %v", err)
+			}
+			vapBinding = &obj
+		case "Issuer":
+			var obj unstructured.Unstructured
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal Issuer: %v", err)
+			}
+			issuers = append(issuers, &obj)
+		case "Certificate":
+			var obj unstructured.Unstructured
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal Certificate: %v", err)
+			}
+			certs = append(certs, &obj)
+		}
+	}
+
+	if deployment == nil || mainSvc == nil || peerSvc == nil || pdb == nil || sa == nil ||
+		clusterRole == nil || crb == nil || role == nil || rb == nil || webhook == nil ||
+		vap == nil || vapBinding == nil {
+		t.Fatalf("missing required Kubernetes objects: deploy=%v mainSvc=%v peerSvc=%v pdb=%v sa=%v cr=%v crb=%v role=%v rb=%v webhook=%v vap=%v vapBinding=%v",
+			deployment != nil, mainSvc != nil, peerSvc != nil, pdb != nil, sa != nil,
+			clusterRole != nil, crb != nil, role != nil, rb != nil, webhook != nil,
+			vap != nil, vapBinding != nil)
+	}
+
+	// HA & Pod security invariants on Deployment.
+	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 2 {
+		t.Errorf("Deployment replicas = %v, want 2", deployment.Spec.Replicas)
+	}
+	if deployment.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType ||
+		deployment.Spec.Strategy.RollingUpdate == nil ||
+		deployment.Spec.Strategy.RollingUpdate.MaxUnavailable.IntVal != 0 {
+		t.Errorf("Deployment strategy must be RollingUpdate with maxUnavailable=0, got %+v", deployment.Spec.Strategy)
+	}
+	podSpec := deployment.Spec.Template.Spec
+	if podSpec.OS == nil || podSpec.OS.Name != corev1.Linux {
+		t.Errorf("Pod OS = %+v, want linux", podSpec.OS)
+	}
+	if podSpec.SecurityContext == nil ||
+		podSpec.SecurityContext.RunAsNonRoot == nil || !*podSpec.SecurityContext.RunAsNonRoot ||
+		podSpec.SecurityContext.RunAsUser == nil || *podSpec.SecurityContext.RunAsUser != 65532 ||
+		podSpec.SecurityContext.RunAsGroup == nil || *podSpec.SecurityContext.RunAsGroup != 65532 ||
+		podSpec.SecurityContext.SeccompProfile == nil || podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("Pod securityContext must enforce rootless 65532:65532 RuntimeDefault, got %+v", podSpec.SecurityContext)
+	}
+	if podSpec.Affinity == nil || podSpec.Affinity.PodAntiAffinity == nil {
+		t.Error("Deployment missing podAntiAffinity")
+	}
+	if len(podSpec.Containers) != 1 {
+		t.Fatalf("expected 1 container, got %d", len(podSpec.Containers))
+	}
+	c := podSpec.Containers[0]
+	if c.SecurityContext == nil ||
+		c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem ||
+		c.SecurityContext.AllowPrivilegeEscalation == nil || *c.SecurityContext.AllowPrivilegeEscalation ||
+		c.SecurityContext.Capabilities == nil || !slices.Contains(c.SecurityContext.Capabilities.Drop, "ALL") {
+		t.Errorf("Container securityContext missing restricted controls: %+v", c.SecurityContext)
+	}
+	foundExistingSecret := false
+	for _, ef := range c.EnvFrom {
+		if ef.SecretRef != nil && ef.SecretRef.Name == "knk-secrets" {
+			foundExistingSecret = true
+		}
+	}
+	if !foundExistingSecret {
+		t.Errorf("expected container envFrom to include existingSecret 'knk-secrets', got %+v", c.EnvFrom)
+	}
+	foundPodNS := false
+	foundAuthSubjects := false
+	for _, e := range c.Env {
+		if e.Name == "POD_NAMESPACE" && e.ValueFrom != nil && e.ValueFrom.FieldRef != nil && e.ValueFrom.FieldRef.FieldPath == "metadata.namespace" {
+			foundPodNS = true
+		}
+		if e.Name == "AUTHORIZED_SUBJECTS" && e.Value == "agents:openclaw" {
+			foundAuthSubjects = true
+		}
+	}
+	if !foundPodNS || !foundAuthSubjects {
+		t.Errorf("expected POD_NAMESPACE downward API (%v) and AUTHORIZED_SUBJECTS (%v)", foundPodNS, foundAuthSubjects)
+	}
+	foundPeerToken := false
+	for _, v := range podSpec.Volumes {
+		if v.Name == "peer-token" && v.Projected != nil {
+			for _, src := range v.Projected.Sources {
+				if src.ServiceAccountToken != nil && src.ServiceAccountToken.Audience == "karinokagi.jjgadgets.tech" {
+					foundPeerToken = true
+				}
+			}
+		}
+	}
+	if !foundPeerToken {
+		t.Error("expected projected peer-token volume with audience karinokagi.jjgadgets.tech")
+	}
+
+	// Service port invariants (main ClusterIP :8080 & :443->webhook, peer headless :8444).
+	if mainSvc.Spec.Type != corev1.ServiceTypeClusterIP || mainSvc.Spec.ClusterIP == corev1.ClusterIPNone {
+		t.Errorf("mainSvc must be ClusterIP, got type=%s clusterIP=%s", mainSvc.Spec.Type, mainSvc.Spec.ClusterIP)
+	}
+	var hasHTTP8080, hasWebhook443 bool
+	for _, p := range mainSvc.Spec.Ports {
+		if p.Port == 8080 && p.TargetPort.StrVal == "http" {
+			hasHTTP8080 = true
+		}
+		if p.Port == 443 && p.TargetPort.StrVal == "webhook" {
+			hasWebhook443 = true
+		}
+	}
+	if !hasHTTP8080 || !hasWebhook443 {
+		t.Errorf("mainSvc missing expected ports 8080->http (%v) or 443->webhook (%v): %+v", hasHTTP8080, hasWebhook443, mainSvc.Spec.Ports)
+	}
+	if peerSvc.Spec.ClusterIP != corev1.ClusterIPNone {
+		t.Errorf("peerSvc must be headless (ClusterIP: None), got %q", peerSvc.Spec.ClusterIP)
+	}
+	var hasPeer8444 bool
+	for _, p := range peerSvc.Spec.Ports {
+		if p.Port == 8444 && p.TargetPort.StrVal == "peer" {
+			hasPeer8444 = true
+		}
+	}
+	if !hasPeer8444 {
+		t.Errorf("peerSvc missing expected port 8444->peer: %+v", peerSvc.Spec.Ports)
+	}
+
+	// PDB invariant.
+	if pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntVal != 1 {
+		t.Errorf("PDB minAvailable = %v, want 1", pdb.Spec.MinAvailable)
+	}
+
+	// Least-privilege RBAC: zero aggregate-to-view/edit and zero cluster-wide secrets.
+	for k := range clusterRole.Labels {
+		if strings.Contains(k, "aggregate-to-view") || strings.Contains(k, "aggregate-to-edit") {
+			t.Errorf("ClusterRole must not carry aggregation label %q", k)
+		}
+	}
+	for _, r := range clusterRole.Rules {
+		if slices.Contains(r.Resources, "secrets") {
+			t.Errorf("ClusterRole must not grant cluster-wide secrets access: %+v", r)
+		}
+	}
+
+	// 2-tier ECDSA P-256 cert-manager PKI with DNS SANs only (zero IP SANs).
+	if len(issuers) != 2 || len(certs) != 2 {
+		t.Fatalf("expected 2 cert-manager Issuers and 2 Certificates, got %d issuers and %d certs", len(issuers), len(certs))
+	}
+	foundLeafCert := false
+	for _, cert := range certs {
+		isCA, _, _ := unstructured.NestedBool(cert.Object, "spec", "isCA")
+		alg, _, _ := unstructured.NestedString(cert.Object, "spec", "privateKey", "algorithm")
+		size, _, _ := unstructured.NestedInt64(cert.Object, "spec", "privateKey", "size")
+		if alg != "ECDSA" || size != 256 {
+			t.Errorf("Certificate %s must use ECDSA P-256, got %s/%d", cert.GetName(), alg, size)
+		}
+		if !isCA {
+			foundLeafCert = true
+			if ips, found, _ := unstructured.NestedStringSlice(cert.Object, "spec", "ipAddresses"); found && len(ips) > 0 {
+				t.Errorf("Leaf Certificate must have zero IP SANs, got %v", ips)
+			}
+			dnsNames, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames")
+			if !slices.Contains(dnsNames, "karinokagi.karinokagi.svc") || !slices.Contains(dnsNames, "*.karinokagi-peer.karinokagi.svc") {
+				t.Errorf("Leaf Certificate missing expected DNS SANs: %v", dnsNames)
+			}
+		}
+	}
+	if !foundLeafCert {
+		t.Error("leaf serving Certificate not found")
+	}
+
+	// MutatingWebhookConfiguration fail-closed invariants.
+	if webhook.Annotations["cert-manager.io/inject-ca-from"] != "karinokagi/karinokagi-serving-cert" {
+		t.Errorf("unexpected webhook inject-ca-from annotation: %v", webhook.Annotations)
+	}
+	if len(webhook.Webhooks) != 1 {
+		t.Fatalf("expected 1 webhook entry, got %d", len(webhook.Webhooks))
+	}
+	wh := webhook.Webhooks[0]
+	if wh.FailurePolicy == nil || *wh.FailurePolicy != admissionregistrationv1.Fail {
+		t.Errorf("webhook failurePolicy = %v, want Fail", wh.FailurePolicy)
+	}
+	if wh.ReinvocationPolicy == nil || *wh.ReinvocationPolicy != admissionregistrationv1.NeverReinvocationPolicy {
+		t.Errorf("webhook reinvocationPolicy = %v, want Never", wh.ReinvocationPolicy)
+	}
+	if wh.SideEffects == nil || *wh.SideEffects != admissionregistrationv1.SideEffectClassNone {
+		t.Errorf("webhook sideEffects = %v, want None", wh.SideEffects)
+	}
+	if wh.ClientConfig.Service == nil || wh.ClientConfig.Service.Name != "karinokagi" || wh.ClientConfig.Service.Path == nil || *wh.ClientConfig.Service.Path != "/mutate-pod" {
+		t.Errorf("unexpected webhook clientConfig.service: %+v", wh.ClientConfig.Service)
+	}
+
+	// 4. Regression test: large YAML integer & string Telegram user IDs must never render in scientific notation.
+	t.Run("telegram_large_user_ids_decimal_from_yaml", func(t *testing.T) {
+		valuesFile := filepath.Join(t.TempDir(), "values-telegram.yaml")
+		yamlValues := "karinokagi:\n  notifiers:\n    telegram:\n      allowedUserIDs:\n        - 123456789\n        - 7654321098\n        - \"9007199254740993\"\n"
+		if err := os.WriteFile(valuesFile, []byte(yamlValues), 0o600); err != nil {
+			t.Fatalf("write values file: %v", err)
+		}
+		out := renderHelmChart(t, "-f", valuesFile, "--show-only", "templates/common.yaml")
+		dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(out), 4096)
+		var gotTG string
+		for {
+			var raw runtime.RawExtension
+			if err := dec.Decode(&raw); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				t.Fatalf("decode YAML: %v", err)
+			}
+			var meta metav1.TypeMeta
+			if err := k8syaml.Unmarshal(raw.Raw, &meta); err != nil || meta.Kind != "Deployment" {
+				continue
+			}
+			var dep appsv1.Deployment
+			if err := k8syaml.Unmarshal(raw.Raw, &dep); err != nil {
+				t.Fatalf("unmarshal Deployment: %v", err)
+			}
+			for _, env := range dep.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == "TELEGRAM_ALLOWED_USER_IDS" {
+					gotTG = env.Value
+				}
+			}
+		}
+		wantTG := "123456789,7654321098,9007199254740993"
+		if gotTG != wantTG {
+			t.Fatalf("TELEGRAM_ALLOWED_USER_IDS = %q, want %q", gotTG, wantTG)
+		}
+	})
+
+	// 5. Regression test: serviceAccount.karinokagi.forceRename must keep Deployment SA and RBAC subjects in sync.
+	t.Run("serviceaccount_forceRename_matches_rbac_subjects", func(t *testing.T) {
+		out := renderHelmChart(t, "--set", "serviceAccount.karinokagi.forceRename=custom-sa")
+		dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(out), 4096)
+		var depSA, saName, crbSA, rbSA string
+		for {
+			var raw runtime.RawExtension
+			if err := dec.Decode(&raw); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				t.Fatalf("decode YAML: %v", err)
+			}
+			if len(bytes.TrimSpace(raw.Raw)) == 0 {
+				continue
+			}
+			var meta metav1.TypeMeta
+			if err := k8syaml.Unmarshal(raw.Raw, &meta); err != nil {
+				t.Fatalf("unmarshal TypeMeta: %v", err)
+			}
+			switch meta.Kind {
+			case "ServiceAccount":
+				var obj corev1.ServiceAccount
+				if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+					t.Fatalf("unmarshal ServiceAccount: %v", err)
+				}
+				saName = obj.Name
+			case "Deployment":
+				var obj appsv1.Deployment
+				if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+					t.Fatalf("unmarshal Deployment: %v", err)
+				}
+				depSA = obj.Spec.Template.Spec.ServiceAccountName
+			case "ClusterRoleBinding":
+				var obj rbacv1.ClusterRoleBinding
+				if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+					t.Fatalf("unmarshal ClusterRoleBinding: %v", err)
+				}
+				if len(obj.Subjects) > 0 {
+					crbSA = obj.Subjects[0].Name
+				}
+			case "RoleBinding":
+				var obj rbacv1.RoleBinding
+				if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+					t.Fatalf("unmarshal RoleBinding: %v", err)
+				}
+				if len(obj.Subjects) > 0 {
+					rbSA = obj.Subjects[0].Name
+				}
+			}
+		}
+		if saName != "custom-sa" || depSA != "custom-sa" || crbSA != "custom-sa" || rbSA != "custom-sa" {
+			t.Fatalf("SA mismatch under forceRename=custom-sa: ServiceAccount=%q Deployment=%q ClusterRoleBinding=%q RoleBinding=%q",
+				saName, depSA, crbSA, rbSA)
+		}
+	})
 }

@@ -1,0 +1,6 @@
+# Built deterministically from Chart.lock via `mise run helm-lint` / `helm dependency build deploy/helm`.
+charts/*.tgz
+
+# Composed deterministically from values.karinokagi.schema.json + charts/common-5.5.2.tgz
+# via deploy/helm/scripts/build-schema.sh (required by Helm v4.3.3+ / v3.22.2+ GHSA-93vf-7wpc-3qjq).
+values.schema.json

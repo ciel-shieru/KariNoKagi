@@ -1,0 +1,104 @@
+{{- if .Values.karinokagi.validatingAdmissionPolicy.enabled }}
+{{- $vapName := include "karinokagi.vapName" . -}}
+{{- $domainPrefix := include "karinokagi.domainPrefix" . -}}
+{{- $enabledLabel := printf "%s/enabled" $domainPrefix -}}
+{{- $enrolledLabel := printf "%s/enrolled" $domainPrefix -}}
+{{- $podIDLabel := printf "%s/pod-id" $domainPrefix -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vapName }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admission
+spec:
+  failurePolicy: {{ .Values.karinokagi.validatingAdmissionPolicy.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods/status", "pods/ephemeralcontainers"]
+  validations:
+    # Rule 1 (CREATE): Enrolled pods may only be created in namespaces labeled
+    # <domainPrefix>/enabled: "true".
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !(has(object.metadata.labels) &&
+          '{{ $enrolledLabel }}' in object.metadata.labels &&
+          object.metadata.labels['{{ $enrolledLabel }}'] == 'true') ||
+        (has(namespaceObject.metadata.labels) &&
+         '{{ $enabledLabel }}' in namespaceObject.metadata.labels &&
+         namespaceObject.metadata.labels['{{ $enabledLabel }}'] == 'true')
+      message: "Pods with label {{ $enrolledLabel }}=true may only be created in namespaces labeled {{ $enabledLabel }}=true."
+      reason: Forbidden
+
+    # Rule 2 (CREATE): Unenrolled pods (enrolled != "true" or absent) MUST NOT carry
+    # <domainPrefix>/pod-id, preventing spoofing across objectSelector.
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !has(object.metadata.labels) ||
+        !('{{ $podIDLabel }}' in object.metadata.labels) ||
+        ('{{ $enrolledLabel }}' in object.metadata.labels &&
+         object.metadata.labels['{{ $enrolledLabel }}'] == 'true')
+      message: "Pods without {{ $enrolledLabel }}=true must not set label {{ $podIDLabel }}."
+      reason: Forbidden
+
+    # Rule 3 (CREATE): Enrolled pods MUST carry a valid lowercase RFC 4122 UUIDv4
+    # <domainPrefix>/pod-id (fails closed if the mutating webhook did not run).
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !(has(object.metadata.labels) &&
+          '{{ $enrolledLabel }}' in object.metadata.labels &&
+          object.metadata.labels['{{ $enrolledLabel }}'] == 'true') ||
+        ('{{ $podIDLabel }}' in object.metadata.labels &&
+         object.metadata.labels['{{ $podIDLabel }}'].matches('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))
+      message: "Pods with {{ $enrolledLabel }}=true must have a valid lowercase RFC 4122 UUIDv4 {{ $podIDLabel }} label."
+      reason: Forbidden
+
+    # Rule 4 (UPDATE): <domainPrefix>/enrolled is strictly immutable in
+    # both presence and exact string value across Pod updates.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        ((has(oldObject.metadata.labels) &&
+          '{{ $enrolledLabel }}' in oldObject.metadata.labels) ==
+         (has(object.metadata.labels) &&
+          '{{ $enrolledLabel }}' in object.metadata.labels) &&
+         (!(has(oldObject.metadata.labels) &&
+            '{{ $enrolledLabel }}' in oldObject.metadata.labels) ||
+          oldObject.metadata.labels['{{ $enrolledLabel }}'] ==
+          object.metadata.labels['{{ $enrolledLabel }}']))
+      message: "Label {{ $enrolledLabel }} is immutable after Pod creation."
+      reason: Forbidden
+
+    # Rule 5 (UPDATE): <domainPrefix>/pod-id is strictly immutable in
+    # both presence and exact string value across Pod updates.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        ((has(oldObject.metadata.labels) &&
+          '{{ $podIDLabel }}' in oldObject.metadata.labels) ==
+         (has(object.metadata.labels) &&
+          '{{ $podIDLabel }}' in object.metadata.labels) &&
+         (!(has(oldObject.metadata.labels) &&
+            '{{ $podIDLabel }}' in oldObject.metadata.labels) ||
+          oldObject.metadata.labels['{{ $podIDLabel }}'] ==
+          object.metadata.labels['{{ $podIDLabel }}']))
+      message: "Label {{ $podIDLabel }} is immutable after Pod creation."
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vapName }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admission
+spec:
+  policyName: {{ $vapName }}
+  validationActions:
+    - Deny
+{{- end }}

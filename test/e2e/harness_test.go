@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -125,7 +126,7 @@ func (b *syncLogBuffer) String() string {
 }
 
 // e2ePKI generates a real 2-tier ECDSA P-256 CA + DNS-SAN-only leaf serving
-// certificate matching deploy/base/cert-manager.yaml (zero IP SANs).
+// certificate matching deploy/helm/templates/cert-manager.yaml (zero IP SANs).
 type e2ePKI struct {
 	dir    string
 	caPool *x509.CertPool
@@ -172,7 +173,7 @@ func newE2EPKI(t *testing.T) *e2ePKI {
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		// Strictly DNS SANs matching deploy/base/cert-manager.yaml (no IP SANs).
+		// Strictly DNS SANs matching deploy/helm/templates/cert-manager.yaml (no IP SANs).
 		DNSNames: []string{
 			"karinokagi.karinokagi.svc",
 			"karinokagi.karinokagi.svc.cluster.local",
@@ -1862,15 +1863,34 @@ func (c *e2eCluster) invokeMutatePodHTTPS(rep *e2eReplica, pod *corev1.Pod) *cor
 	return &mutated
 }
 
-// compileRepoVAPEvaluator loads and compiles the real CEL rules from
-// deploy/base/validatingadmissionpolicy.yaml using k8s.io/apiserver's CEL compiler.
+// renderHelmVAPManifest renders the cluster-wide ValidatingAdmissionPolicy and
+// Binding from deploy/helm using helm template.
+func renderHelmVAPManifest(t *testing.T) []byte {
+	t.Helper()
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Fatalf("helm binary not found in PATH (run via 'mise run e2e'): %v", err)
+	}
+	chartDir := filepath.Join("..", "..", "deploy", "helm")
+	cmd := exec.CommandContext(t.Context(), helmBin, //nolint:gosec // helm resolved via LookPath
+		"template", "karinokagi", chartDir,
+		"--namespace", "karinokagi",
+		"--show-only", "templates/validatingadmissionpolicy.yaml",
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helm template VAP failed (ensure 'mise run helm-lint' has built dependencies): %v\nstderr:\n%s", err, stderr.String())
+	}
+	return stdout.Bytes()
+}
+
+// compileRepoVAPEvaluator renders and compiles the real CEL rules from
+// deploy/helm/templates/validatingadmissionpolicy.yaml using k8s.io/apiserver's CEL compiler.
 func compileRepoVAPEvaluator(t *testing.T) plugincel.ConditionEvaluator {
 	t.Helper()
-	manifestPath := filepath.Join("..", "..", "deploy", "base", "validatingadmissionpolicy.yaml")
-	data, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", manifestPath, err)
-	}
+	data := renderHelmVAPManifest(t)
 
 	var policyObj *admissionregistrationv1.ValidatingAdmissionPolicy
 	dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
@@ -1898,7 +1918,7 @@ func compileRepoVAPEvaluator(t *testing.T) plugincel.ConditionEvaluator {
 		}
 	}
 	if policyObj == nil || len(policyObj.Spec.Validations) == 0 {
-		t.Fatalf("ValidatingAdmissionPolicy validations not found in %s", manifestPath)
+		t.Fatal("ValidatingAdmissionPolicy validations not found in rendered deploy/helm chart")
 	}
 
 	exprs := make([]plugincel.ExpressionAccessor, 0, len(policyObj.Spec.Validations))

@@ -43,6 +43,9 @@ jobs:
       - name: Run govulncheck
         run: mise exec -- govulncheck ./...
 
+      - name: Lint and validate Helm chart
+        run: mise run helm-lint
+
       - name: Run unit tests with race detector
         env:
           CGO_ENABLED: "1"
@@ -50,9 +53,6 @@ jobs:
 
       - name: Lint and test multi-harness hooks
         run: mise run test-hooks
-
-      - name: Validate Kubernetes base manifests with kustomize
-        run: mise exec -- kubectl kustomize deploy/base >/dev/null
 
       - name: Upload coverage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,0 +1,47 @@
+{{- if .Values.karinokagi.webhook.enabled }}
+{{- $ns := .Release.Namespace -}}
+{{- $mainSvc := include "karinokagi.mainServiceName" . -}}
+{{- $servingCert := include "karinokagi.servingCertName" . -}}
+{{- $domainPrefix := include "karinokagi.domainPrefix" . -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "karinokagi.webhookName" . }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: webhook
+  {{- if .Values.karinokagi.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" $ns $servingCert }}
+  {{- end }}
+webhooks:
+  - name: {{ printf "pod-mutator.%s" $domainPrefix }}
+    admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        namespace: {{ $ns }}
+        name: {{ $mainSvc }}
+        path: /mutate-pod
+        port: 443
+      {{- if and (not .Values.karinokagi.certManager.enabled) .Values.karinokagi.webhook.caBundle }}
+      caBundle: {{ .Values.karinokagi.webhook.caBundle }}
+      {{- end }}
+    failurePolicy: {{ .Values.karinokagi.webhook.failurePolicy | default "Fail" }}
+    matchPolicy: Equivalent
+    reinvocationPolicy: Never
+    sideEffects: None
+    timeoutSeconds: {{ .Values.karinokagi.webhook.timeoutSeconds | default 5 }}
+    namespaceSelector:
+      matchLabels:
+        {{ printf "%s/enabled" $domainPrefix }}: "true"
+    objectSelector:
+      matchLabels:
+        {{ printf "%s/enrolled" $domainPrefix }}: "true"
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+{{- end }}

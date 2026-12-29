@@ -1,0 +1,196 @@
+{{- /*
+Wire structured karinokagi.* configuration values into the bjw-s-labs/common
+controller container env & envFrom on a deep copy of .Values, preserving user
+overrides under controllers.karinokagi.containers.karinokagi.env / envFrom.
+*/ -}}
+{{- $values := deepCopy .Values -}}
+{{- $k := $values.karinokagi | default dict -}}
+{{- $domainPrefix := include "karinokagi.domainPrefix" . -}}
+{{- $peerSvcName := include "karinokagi.peerServiceName" . -}}
+
+{{- if and (hasKey $values "controllers") (hasKey $values.controllers "karinokagi") (hasKey $values.controllers.karinokagi "containers") (hasKey $values.controllers.karinokagi.containers "karinokagi") -}}
+  {{- $container := $values.controllers.karinokagi.containers.karinokagi -}}
+  {{- $generatedEnv := dict
+    "POD_NAMESPACE" (dict "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.namespace")))
+    "POD_NAME" (dict "valueFrom" (dict "fieldRef" (dict "fieldPath" "metadata.name")))
+    "SERVICE_ACCOUNT_NAME" (dict "valueFrom" (dict "fieldRef" (dict "fieldPath" "spec.serviceAccountName")))
+    "DOMAIN_PREFIX" $domainPrefix
+    "LOG_LEVEL" (dig "logLevel" "info" $k)
+    "MCP_LISTEN_ADDR" ":8080"
+    "METRICS_LISTEN_ADDR" ":8081"
+    "HEALTH_PROBE_ADDR" ":8082"
+    "WEBHOOK_LISTEN_ADDR" ":8443"
+    "WEBHOOK_CERT_DIR" "/var/run/karinokagi/tls"
+    "PEER_LISTEN_ADDR" ":8444"
+    "PEER_CERT_DIR" "/var/run/karinokagi/tls"
+    "PEER_HEADLESS_SERVICE" $peerSvcName
+    "PEER_TOKEN_PATH" "/var/run/secrets/karinokagi/peer/token"
+    "LEADER_ELECTION_ENABLED" (dig "leaderElection" "enabled" true $k | toString)
+    "LEADER_ELECTION_ID" (dig "leaderElection" "id" "karinokagi-leader-lock" $k)
+    "NETWORK_POLICY_KIND" (dig "networkPolicyKind" "cilium" $k)
+    "CILIUM_DNS_RULE_MODE" (dig "ciliumDnsRuleMode" "wildcard" $k)
+    "CNP_API_VERSION" (dig "cnpApiVersion" "v1beta1" $k)
+    "CNP_TIER" (dig "cnpTier" "Admin" $k)
+    "CNP_PRIORITY" (dig "cnpPriority" 100 $k | toString)
+    "TOKEN_EXPIRATION_SECONDS" (dig "tokenExpirationSeconds" 900 $k | toString)
+    "TOKEN_FILE_MODE" (dig "tokenFileMode" 288 $k | toString)
+    "ATTESTATION_TTL" (dig "attestationTTL" "15s" $k)
+    "MIN_IPV4_PREFIX_LEN" (dig "minIPv4PrefixLen" 8 $k | toString)
+    "MIN_IPV6_PREFIX_LEN" (dig "minIPv6PrefixLen" 16 $k | toString)
+    "VALIDITY_MODE" (dig "validityMode" "ttl" $k)
+    "DEFAULT_GRANT_TTL" (dig "defaultGrantTTL" "15m" $k)
+    "MAX_GRANT_TTL" (dig "maxGrantTTL" "1h" $k)
+    "AUDIT_RETENTION" (dig "auditRetention" "24h" $k)
+    "REVIEW_MODE" (dig "reviewMode" "alert" $k)
+    "REVIEW_TIMEOUT" (dig "reviewTimeout" "5m" $k)
+    "LLM_API_MODE" (dig "llm" "apiMode" "chat_completions" $k)
+    "LLM_JSON_OBJECT_FALLBACK" (dig "llm" "jsonObjectFallback" false $k | toString)
+    "LLM_TIMEOUT" (dig "llm" "timeout" "30s" $k)
+    "LLM_TEMPERATURE" (dig "llm" "temperature" 0 $k | toString)
+    "LLM_ERROR_FALLBACK" (dig "llm" "errorFallback" "deny" $k)
+    "WEBHOOK_TIMEOUT" (dig "notifiers" "webhook" "timeout" "10s" $k)
+    "NTFY_QUICK_DENY_PRESET_INDEX" (dig "notifiers" "ntfy" "quickDenyPresetIndex" 2 $k | toString)
+    "PUSHOVER_API_URL" (dig "notifiers" "pushover" "apiURL" "https://api.pushover.net/1/messages.json" $k)
+  -}}
+
+  {{- $audiences := dig "allowedAudiences" list $k -}}
+  {{- if gt (len $audiences) 0 -}}
+    {{- $_ := set $generatedEnv "ALLOWED_AUDIENCES" (join "," $audiences) -}}
+  {{- else -}}
+    {{- $_ := set $generatedEnv "ALLOWED_AUDIENCES" $domainPrefix -}}
+  {{- end -}}
+
+  {{- $legacy := dig "legacyDomainPrefixes" list $k -}}
+  {{- if gt (len $legacy) 0 -}}
+    {{- $_ := set $generatedEnv "LEGACY_DOMAIN_PREFIXES" (join "," $legacy) -}}
+  {{- end -}}
+
+  {{- with (dig "publicBaseURL" "" $k) -}}
+    {{- $_ := set $generatedEnv "PUBLIC_BASE_URL" . -}}
+  {{- end -}}
+
+  {{- $subjects := dig "authorizedSubjects" list $k -}}
+  {{- if gt (len $subjects) 0 -}}
+    {{- $_ := set $generatedEnv "AUTHORIZED_SUBJECTS" (join "," $subjects) -}}
+  {{- end -}}
+
+  {{- $blockedCIDRs := dig "blockedCIDRs" list $k -}}
+  {{- if gt (len $blockedCIDRs) 0 -}}
+    {{- $_ := set $generatedEnv "BLOCKED_CIDRS" (join "," $blockedCIDRs) -}}
+  {{- end -}}
+
+  {{- $blockedFQDNs := dig "blockedFQDNPatterns" list $k -}}
+  {{- if gt (len $blockedFQDNs) 0 -}}
+    {{- $_ := set $generatedEnv "BLOCKED_FQDN_PATTERNS" (join "," $blockedFQDNs) -}}
+  {{- end -}}
+
+  {{- $blockedNS := dig "blockedTargetNamespaces" list $k -}}
+  {{- if gt (len $blockedNS) 0 -}}
+    {{- $_ := set $generatedEnv "BLOCKED_TARGET_NAMESPACES" (join "," $blockedNS) -}}
+  {{- end -}}
+
+  {{- $presets := dig "denyReasonPresets" list $k -}}
+  {{- if gt (len $presets) 0 -}}
+    {{- $_ := set $generatedEnv "DENY_REASON_PRESETS" (toJson $presets) -}}
+  {{- end -}}
+
+  {{- with (dig "llm" "baseURL" "" $k) -}}
+    {{- $_ := set $generatedEnv "LLM_BASE_URL" . -}}
+  {{- end -}}
+  {{- with (dig "llm" "model" "" $k) -}}
+    {{- $_ := set $generatedEnv "LLM_MODEL" . -}}
+  {{- end -}}
+  {{- with (dig "llm" "securityPosture" "" $k) -}}
+    {{- $_ := set $generatedEnv "LLM_SECURITY_POSTURE" . -}}
+  {{- end -}}
+  {{- with (dig "llm" "securityPostureFile" "" $k) -}}
+    {{- $_ := set $generatedEnv "LLM_SECURITY_POSTURE_FILE" . -}}
+  {{- end -}}
+
+  {{- with (dig "notifiers" "webhook" "url" "" $k) -}}
+    {{- $_ := set $generatedEnv "WEBHOOK_URL" . -}}
+  {{- end -}}
+  {{- with (dig "notifiers" "ntfy" "url" "" $k) -}}
+    {{- $_ := set $generatedEnv "NTFY_URL" . -}}
+  {{- end -}}
+  {{- with (dig "notifiers" "ntfy" "topic" "" $k) -}}
+    {{- $_ := set $generatedEnv "NTFY_TOPIC" . -}}
+  {{- end -}}
+  {{- with (dig "notifiers" "ntfy" "username" "" $k) -}}
+    {{- $_ := set $generatedEnv "NTFY_USERNAME" . -}}
+  {{- end -}}
+  {{- with (dig "notifiers" "matrix" "homeserverURL" "" $k) -}}
+    {{- $_ := set $generatedEnv "MATRIX_HOMESERVER_URL" . -}}
+  {{- end -}}
+  {{- with (dig "notifiers" "matrix" "roomID" "" $k) -}}
+    {{- $_ := set $generatedEnv "MATRIX_ROOM_ID" . -}}
+  {{- end -}}
+  {{- $matrixUsers := dig "notifiers" "matrix" "allowedUsers" list $k -}}
+  {{- if gt (len $matrixUsers) 0 -}}
+    {{- $_ := set $generatedEnv "MATRIX_ALLOWED_USERS" (join "," $matrixUsers) -}}
+  {{- end -}}
+  {{- with (dig "notifiers" "discord" "channelID" "" $k) -}}
+    {{- $_ := set $generatedEnv "DISCORD_CHANNEL_ID" . -}}
+  {{- end -}}
+  {{- $discordUsers := dig "notifiers" "discord" "allowedUserIDs" list $k -}}
+  {{- if gt (len $discordUsers) 0 -}}
+    {{- $_ := set $generatedEnv "DISCORD_ALLOWED_USER_IDS" (join "," $discordUsers) -}}
+  {{- end -}}
+  {{- $discordRoles := dig "notifiers" "discord" "allowedRoleIDs" list $k -}}
+  {{- if gt (len $discordRoles) 0 -}}
+    {{- $_ := set $generatedEnv "DISCORD_ALLOWED_ROLE_IDS" (join "," $discordRoles) -}}
+  {{- end -}}
+  {{- with (dig "notifiers" "telegram" "chatID" "" $k) -}}
+    {{- $_ := set $generatedEnv "TELEGRAM_CHAT_ID" . -}}
+  {{- end -}}
+  {{- $telegramUsers := dig "notifiers" "telegram" "allowedUserIDs" list $k -}}
+  {{- if gt (len $telegramUsers) 0 -}}
+    {{- $tgStrings := list -}}
+    {{- range $uid := $telegramUsers -}}
+      {{- if kindIs "string" $uid -}}
+        {{- $tgStrings = append $tgStrings $uid -}}
+      {{- else -}}
+        {{- $tgStrings = append $tgStrings (printf "%d" (int64 $uid)) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $generatedEnv "TELEGRAM_ALLOWED_USER_IDS" (join "," $tgStrings) -}}
+  {{- end -}}
+
+  {{- /* Merge user env overrides on top of generated env */ -}}
+  {{- $userEnv := $container.env | default dict -}}
+  {{- if kindIs "map" $userEnv -}}
+    {{- $_ := set $container "env" (mergeOverwrite $generatedEnv $userEnv) -}}
+  {{- else -}}
+    {{- /* If user explicitly provided a slice for env, keep generated vars first then user list */ -}}
+    {{- $envSlice := list -}}
+    {{- range $name := (keys $generatedEnv | sortAlpha) -}}
+      {{- $val := get $generatedEnv $name -}}
+      {{- if kindIs "map" $val -}}
+        {{- $envSlice = append $envSlice (merge (dict "name" $name) $val) -}}
+      {{- else -}}
+        {{- $envSlice = append $envSlice (dict "name" $name "value" ($val | toString)) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $container "env" (concat $envSlice $userEnv) -}}
+  {{- end -}}
+
+  {{- /* Wire karinokagi.existingSecret into container envFrom without duplicating */ -}}
+  {{- $existingSecret := dig "existingSecret" "" $k -}}
+  {{- if $existingSecret -}}
+    {{- $envFrom := $container.envFrom | default list -}}
+    {{- $alreadyPresent := false -}}
+    {{- range $entry := $envFrom -}}
+      {{- if and (hasKey $entry "secretRef") (eq (dig "secretRef" "name" "" $entry) $existingSecret) -}}
+        {{- $alreadyPresent = true -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not $alreadyPresent -}}
+      {{- $envFrom = append $envFrom (dict "secretRef" (dict "name" $existingSecret)) -}}
+    {{- end -}}
+    {{- $_ := set $container "envFrom" $envFrom -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $commonCtx := merge (dict) . -}}
+{{- $_ := set $commonCtx "Values" $values -}}
+{{- include "bjw-s.common.loader.all" $commonCtx -}}

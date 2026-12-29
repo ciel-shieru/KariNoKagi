@@ -1,0 +1,355 @@
+# yaml-language-server: $schema=values.schema.json
+
+# KariNoKagi Helm chart values built on bjw-s-labs/common (v5.5.2).
+# Security defaults are fail-closed, rootless (65532:65532), read-only rootfs,
+# HA (2 replicas + anti-affinity + PDB), and never store plaintext secrets here.
+
+global:
+  nameOverride: null
+  fullnameOverride: null
+  createDefaultServiceAccount: false
+  templateEvaluation:
+    excludePaths:
+      - [karinokagi, llm, securityPosture]
+      - [karinokagi, denyReasonPresets]
+      - [controllers, karinokagi, containers, karinokagi, env, LLM_SECURITY_POSTURE]
+      - [controllers, karinokagi, containers, karinokagi, env, DENY_REASON_PRESETS]
+
+# Optional: enable namespace creation with Pod Security Admission (restricted) labels
+# when not using `helm install --create-namespace`.
+namespace:
+  create: false
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+
+# Structured KariNoKagi controller, admission, review, and guardrail configuration.
+karinokagi:
+  # Primary label, annotation, webhook, and projected SA token audience domain prefix.
+  domainPrefix: "karinokagi.jjgadgets.tech"
+  # Optional legacy domain prefixes included in cleanup sweeps during domain migrations.
+  legacyDomainPrefixes: []
+  # Structured JSON log level: debug, info, warn, error.
+  logLevel: "info"
+  # External base URL for signed HTML review cards and ntfy/Pushover callback links
+  # (e.g., "https://karinokagi.example.com"). Required when ntfy or Pushover is enabled.
+  publicBaseURL: ""
+
+  # Kubernetes Lease leader election for reconciler and notification bots.
+  leaderElection:
+    enabled: true
+    id: "karinokagi-leader-lock"
+
+  # Active network policy backend: cilium, kubernetes, or kube-network-policies.
+  networkPolicyKind: "cilium"
+  # Cilium companion kube-dns port 53 rules.dns mode: wildcard or strict.
+  ciliumDnsRuleMode: "wildcard"
+  # ClusterNetworkPolicy API version for kube-network-policies: v1beta1 or v1alpha2.
+  cnpApiVersion: "v1beta1"
+  # ClusterNetworkPolicy tier: Admin or Baseline.
+  cnpTier: "Admin"
+  # ClusterNetworkPolicy priority (0-1000).
+  cnpPriority: 100
+
+  # Allowed Kubernetes TokenReview audiences. Defaults to [karinokagi.domainPrefix] when empty.
+  allowedAudiences: []
+  # REQUIRED AT RUNTIME (fail-closed): allowlisted "<namespace>:<serviceaccount>" subjects
+  # permitted to call KariNoKagi MCP, attestation, and lifecycle endpoints.
+  # Example:
+  #   authorizedSubjects:
+  #     - "agents:openclaw"
+  authorizedSubjects: []
+  # Projected ServiceAccount token lifetime in seconds (600-3600).
+  tokenExpirationSeconds: 900
+  # Read-only POSIX file mode for injected projected token volume (decimal 288 == octal 0440).
+  tokenFileMode: 288
+  # Single-use RAM attestation TTL (must be > 0s and <= 5m).
+  attestationTTL: "15s"
+
+  # Grant validity mode: ttl, turn, or session.
+  validityMode: "ttl"
+  # Default grant TTL when an agent omits requested duration.
+  defaultGrantTTL: "15m"
+  # Hard upper bound TTL for all grants.
+  maxGrantTTL: "1h"
+  # Retention period for terminal NetworkAccessRequest audit CRs.
+  auditRetention: "24h"
+
+  # Review subsystem mode: alert (human channels) or llm (OpenAI-compatible auto-reviewer).
+  reviewMode: "alert"
+  # Timeout before PendingReview requests fail closed to Denied.
+  reviewTimeout: "5m"
+  # Optional custom deny reason presets (uses built-in 5 presets when empty).
+  denyReasonPresets: []
+
+  # Deterministic destination guardrails (uses built-in RFC1918/metadata/loopback/IPv6-bypass
+  # blocklists excluding CGNAT 100.64.0.0/10 when empty).
+  blockedCIDRs: []
+  minIPv4PrefixLen: 8
+  minIPv6PrefixLen: 16
+  # Uses built-in blocked FQDN patterns (*, localhost, *.localhost, cluster.local, *.cluster.local, *.internal) when empty.
+  blockedFQDNPatterns: []
+  # Additional target namespaces blocked for pod destinations (kube-system and release namespace are always enforced).
+  blockedTargetNamespaces: []
+
+  # Name of a pre-existing Kubernetes Secret in the release namespace injected via envFrom.
+  # Store all sensitive credentials here instead of values.yaml:
+  #   LLM_API_KEY, WEBHOOK_SECRET, NTFY_TOKEN, NTFY_PASSWORD,
+  #   MATRIX_ACCESS_TOKEN, DISCORD_BOT_TOKEN, TELEGRAM_BOT_TOKEN,
+  #   PUSHOVER_API_TOKEN, PUSHOVER_USER_KEY.
+  existingSecret: ""
+
+  # OpenAI-compatible LLM auto-reviewer configuration (used when reviewMode == "llm").
+  llm:
+    # Wire protocol: chat_completions or responses.
+    apiMode: "chat_completions"
+    # Fallback to json_object response_format for local inference engines lacking strict json_schema.
+    jsonObjectFallback: false
+    baseURL: ""
+    model: ""
+    timeout: "30s"
+    temperature: 0
+    securityPosture: ""
+    securityPostureFile: ""
+    # Fail-closed action on LLM error/timeout: deny or ask-human ("allow" is forbidden).
+    errorFallback: "deny"
+
+  # Human notification channels (non-secret routing & allowlist config only; put tokens in existingSecret).
+  notifiers:
+    webhook:
+      url: ""
+      timeout: "10s"
+    ntfy:
+      url: ""
+      topic: ""
+      username: ""
+      quickDenyPresetIndex: 2
+    matrix:
+      homeserverURL: ""
+      roomID: ""
+      allowedUsers: []
+    discord:
+      channelID: ""
+      allowedUserIDs: []
+      allowedRoleIDs: []
+    telegram:
+      chatID: ""
+      allowedUserIDs: []
+    pushover:
+      apiURL: "https://api.pushover.net/1/messages.json"
+
+  # 2-tier ECDSA P-256 cert-manager PKI for webhook (:8443) and internal peer TLS 1.3 mesh (:8444).
+  certManager:
+    enabled: true
+    clusterDomain: "cluster.local"
+    # Override TLS Secret name when bringing your own certificates (certManager.enabled: false).
+    tlsSecretName: ""
+    caDuration: "43800h"
+    caRenewBefore: "8760h"
+    certDuration: "2160h"
+    certRenewBefore: "360h"
+
+  # Layer 2 MutatingWebhookConfiguration settings.
+  webhook:
+    enabled: true
+    # Fail-closed admission enforcement.
+    failurePolicy: "Fail"
+    timeoutSeconds: 5
+    # Base64-encoded PEM CA bundle (used only when certManager.enabled is false).
+    caBundle: ""
+
+  # Layer 1 cluster-wide ValidatingAdmissionPolicy & Binding settings.
+  validatingAdmissionPolicy:
+    enabled: true
+    # Fail-closed admission enforcement.
+    failurePolicy: "Fail"
+
+  # Least-privilege RBAC (zero aggregate-to-view/edit, zero cluster-wide Secret access).
+  rbac:
+    create: true
+
+# bjw-s-labs/common ServiceAccount configuration.
+serviceAccount:
+  karinokagi:
+    enabled: true
+    automountServiceAccountToken: true
+    forceRename: '{{ include "karinokagi.fullname" . }}'
+
+# bjw-s-labs/common Deployment, PodDisruptionBudget, and hardened Pod/Container spec.
+controllers:
+  karinokagi:
+    enabled: true
+    type: deployment
+    replicas: 2
+    revisionHistoryLimit: 5
+    strategy: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    podDisruptionBudget:
+      minAvailable: 1
+    serviceAccount:
+      identifier: karinokagi
+    pod:
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 30
+      os:
+        name: linux
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: '{{ include "bjw-s.common.lib.chart.names.name" . }}'
+                    app.kubernetes.io/instance: '{{ .Release.Name }}'
+                    app.kubernetes.io/controller: karinokagi
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+    containers:
+      karinokagi:
+        image:
+          repository: ghcr.io/ciel-shieru/karinokagi
+          tag: '{{ trimPrefix "v" .Chart.AppVersion }}'
+          pullPolicy: IfNotPresent
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+              - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        ports:
+          - name: http
+            containerPort: 8080
+            protocol: TCP
+          - name: metrics
+            containerPort: 8081
+            protocol: TCP
+          - name: probes
+            containerPort: 8082
+            protocol: TCP
+          - name: webhook
+            containerPort: 8443
+            protocol: TCP
+          - name: peer
+            containerPort: 8444
+            protocol: TCP
+        # Additional env overrides merged on top of generated karinokagi.* env vars.
+        env: {}
+        # Additional envFrom entries (karinokagi.existingSecret is appended automatically).
+        envFrom: []
+        probes:
+          liveness:
+            enabled: true
+            custom: true
+            spec:
+              httpGet:
+                path: /healthz
+                port: probes
+                scheme: HTTP
+              initialDelaySeconds: 10
+              periodSeconds: 15
+              timeoutSeconds: 3
+              failureThreshold: 3
+          readiness:
+            enabled: true
+            custom: true
+            spec:
+              httpGet:
+                path: /readyz
+                port: probes
+                scheme: HTTP
+              initialDelaySeconds: 5
+              periodSeconds: 10
+              timeoutSeconds: 3
+              failureThreshold: 3
+          startup:
+            enabled: false
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+
+# bjw-s-labs/common Services: ClusterIP main (:8080 MCP/API + :443->8443 webhook)
+# and headless peer service (:8444 TLS 1.3 peer RAM lookups).
+service:
+  main:
+    enabled: true
+    controller: karinokagi
+    primary: true
+    type: ClusterIP
+    forceRename: '{{ include "karinokagi.mainServiceName" . }}'
+    ports:
+      http:
+        port: 8080
+        targetPort: http
+        protocol: TCP
+      webhook:
+        port: 443
+        targetPort: webhook
+        protocol: TCP
+  peer:
+    enabled: true
+    controller: karinokagi
+    type: ClusterIP
+    clusterIP: None
+    publishNotReadyAddresses: false
+    forceRename: '{{ include "karinokagi.peerServiceName" . }}'
+    ports:
+      peer:
+        port: 8444
+        targetPort: peer
+        protocol: TCP
+
+# bjw-s-labs/common Volumes: TLS cert secret, custom-audience projected peer SA token, and RAM /tmp.
+persistence:
+  tls-certs:
+    enabled: true
+    type: secret
+    name: '{{ include "karinokagi.tlsSecretName" . }}'
+    defaultMode: 288
+    globalMounts:
+      - path: /var/run/karinokagi/tls
+        readOnly: true
+  peer-token:
+    enabled: true
+    type: projected
+    defaultMode: 288
+    sources:
+      - serviceAccountToken:
+          audience: '{{ include "karinokagi.domainPrefix" . }}'
+          expirationSeconds: 900
+          path: token
+    globalMounts:
+      - path: /var/run/secrets/karinokagi/peer
+        readOnly: true
+  tmp:
+    enabled: true
+    type: emptyDir
+    medium: Memory
+    sizeLimit: 64Mi
+    globalMounts:
+      - path: /tmp

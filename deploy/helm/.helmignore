@@ -1,0 +1,6 @@
+.gitignore
+scripts/
+values.karinokagi.schema.json
+*.bak
+*.tmp
+.DS_Store

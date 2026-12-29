@@ -83,9 +83,12 @@ func TestKindClusterE2E(t *testing.T) {
 		t.Fatalf("create controller-runtime client: %v", err)
 	}
 
-	// 1. Apply real repo CRD and ValidatingAdmissionPolicy manifests.
-	crdPath := filepath.Join("..", "..", "deploy", "crds", "karinokagi.jjgadgets.tech_networkaccessrequests.yaml")
-	vapPath := filepath.Join("..", "..", "deploy", "base", "validatingadmissionpolicy.yaml")
+	// 1. Apply real repo CRD and Helm-rendered ValidatingAdmissionPolicy manifests.
+	crdPath := filepath.Join("..", "..", "deploy", "helm", "crds", "karinokagi.jjgadgets.tech_networkaccessrequests.yaml")
+	vapPath := filepath.Join(t.TempDir(), "validatingadmissionpolicy.yaml")
+	if err := os.WriteFile(vapPath, renderHelmVAPManifest(t), 0o600); err != nil {
+		t.Fatalf("write rendered VAP manifest: %v", err)
+	}
 	runKubectl(t, kubectlBin, kubeconfigPath, "apply", "-f", crdPath)
 	runKubectl(t, kubectlBin, kubeconfigPath, "wait", "--for=condition=Established", "crd/networkaccessrequests.karinokagi.jjgadgets.tech", "--timeout=60s")
 	runKubectl(t, kubectlBin, kubeconfigPath, "apply", "-f", vapPath)

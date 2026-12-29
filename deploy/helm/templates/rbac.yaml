@@ -1,29 +1,20 @@
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: karinokagi
-  namespace: karinokagi
-  labels:
-    app.kubernetes.io/name: karinokagi
-    app.kubernetes.io/component: controller
-    app.kubernetes.io/part-of: karinokagi
-automountServiceAccountToken: true
----
+{{- if .Values.karinokagi.rbac.create }}
+{{- $fullname := include "karinokagi.fullname" . -}}
+{{- $saName := include "karinokagi.serviceAccountName" . -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: karinokagi-manager
+  name: {{ $fullname }}-manager
   labels:
-    app.kubernetes.io/name: karinokagi
+    {{- include "karinokagi.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
-    app.kubernetes.io/part-of: karinokagi
 rules:
   # Layer 3 caller & :8444 peer identity verification via TokenReview.
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]
     verbs: ["create"]
   # Read-only Pod and Namespace lookup for UID->pod-id binding, target selector
-  # existence validation, and Pod deletion cleanup. No cluster-wide Secret access.
+  # existence validation, and Pod deletion cleanup. Zero cluster-wide Secret access.
   - apiGroups: [""]
     resources: ["pods", "namespaces"]
     verbs: ["get", "list", "watch"]
@@ -52,35 +43,33 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: karinokagi-manager
+  name: {{ $fullname }}-manager
   labels:
-    app.kubernetes.io/name: karinokagi
+    {{- include "karinokagi.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
-    app.kubernetes.io/part-of: karinokagi
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: karinokagi-manager
+  name: {{ $fullname }}-manager
 subjects:
   - kind: ServiceAccount
-    name: karinokagi
-    namespace: karinokagi
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: karinokagi-leader-election
-  namespace: karinokagi
+  name: {{ $fullname }}-leader-election
+  namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: karinokagi
+    {{- include "karinokagi.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
-    app.kubernetes.io/part-of: karinokagi
 rules:
   # Controller-runtime Lease leader election in KariNoKagi's own namespace.
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Namespace-scoped EndpointSlice discovery for headless peer service (karinokagi-peer).
+  # Namespace-scoped EndpointSlice discovery for headless peer service.
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
@@ -91,17 +80,17 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: karinokagi-leader-election
-  namespace: karinokagi
+  name: {{ $fullname }}-leader-election
+  namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: karinokagi
+    {{- include "karinokagi.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
-    app.kubernetes.io/part-of: karinokagi
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: karinokagi-leader-election
+  name: {{ $fullname }}-leader-election
 subjects:
   - kind: ServiceAccount
-    name: karinokagi
-    namespace: karinokagi
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
