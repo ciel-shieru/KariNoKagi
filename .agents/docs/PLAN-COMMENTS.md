@@ -1,7 +1,7 @@
 # KariNoKagi — Engineering & Security Review Log
 
-**Last Updated:** 2026-12-29. Covers all completed Waves 1–4 commits (`7ce4a34` through `96bebce`).  
-**Companion Tracker:** [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md) · **ADRs:** [`adr/README.md`](./adr/README.md) · **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md), [`REVIEWER-W3A.md`](./REVIEWER-W3A.md), [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md), [`REVIEWER-W4.md`](./REVIEWER-W4.md)
+**Last Updated:** 2026-12-29. Covers completed Waves 1–4 commits (`7ce4a34` through `17cbac9`) and Wave 5 (`AGENTS.md`, deep agent guides, ADRs `0008`–`0012`).  
+**Agent Entrypoint:** [`AGENTS.md`](../../AGENTS.md) · **Companion Tracker:** [`PLAN-PROGRESS.md`](./PLAN-PROGRESS.md) · **ADRs:** [`adr/README.md`](./adr/README.md) (`0001`–`0012`) · **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md), [`REVIEWER-SEC.md`](./REVIEWER-SEC.md), [`REVIEWER-CORE.md`](./REVIEWER-CORE.md), [`REVIEWER-W3A.md`](./REVIEWER-W3A.md), [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md), [`REVIEWER-W4.md`](./REVIEWER-W4.md)
 
 This document records non-obvious architectural decisions, dependency/toolchain constraints, and subtle security bugs uncovered during implementation and independent adversarial security reviews (`reviewer-foundation`, `reviewer-sec`, `reviewer-core`, `reviewer-w3a`, `reviewer-final`, `reviewer-w4`).
 
@@ -139,5 +139,16 @@ This document records non-obvious architectural decisions, dependency/toolchain 
   - `deploy/helm/templates/_helpers.tpl` (`karinokagi.serviceAccountName`) now resolves `controllers.karinokagi.serviceAccount.name`, then `serviceAccount.<id>.forceRename`, then `serviceAccount.<id>.nameOverride` (via `tpl ... | lower`), preventing `ClusterRoleBinding`/`RoleBinding` from desyncing from the Deployment SA.
   - `deploy/helm/scripts/build-schema.sh` runs `chmod 0644` on the `mktemp` output before `mv` so `values.schema.json` is never packaged as `0600` in OCI tarballs.
   - Added fast, idempotent `[tasks.helm-prepare]` in `mise.toml` wired as `depends = ["helm-prepare"]` on `[tasks.test]` and `[tasks.e2e]` so fresh checkouts pass `mise run test` / `mise run e2e` immediately with zero repeat network hits.
-- **Documentation & Governance Separation (`45b9c74`, `1aac0e0`)**:
+- **Documentation & Governance Separation (`45b9c74`, `1aac0e0`, `17cbac9`)**:
   - User-facing onboarding, Japanese **仮の鍵** etymology, and verified Helm OCI + keyless `cosign` installation live in root `README.md` (`1aac0e0`), while all internal plan/progress/review records (`REVIEWER-{FOUNDATION,SEC,CORE,W3A,FINAL,W4}.md`) and ADRs (`0001`–`0007`) live under `.agents/docs/`.
+
+---
+
+## 12. Wave 5: Agent Onboarding (`AGENTS.md`), Deep Reference Guides & ADRs `0008`–`0012`
+
+- **Small-Model-Friendly `AGENTS.md` Entrypoint (`AGENTS.md`)**:
+  - Synthesized all hard security invariants, concrete anti-patterns discovered across Waves 1–4, HA/race-free ordering best practices, the mandatory `.agents/docs/` + `.agents/docs/adr/` maintenance rule, and a complete index table covering every document under `.agents/docs/` so even smaller local models can navigate the repository accurately without context bloat.
+- **Deep Agent-Facing Guides (`.agents/docs/`)**:
+  - Added [`ARCHITECTURE-AND-FLOWS.md`](./ARCHITECTURE-AND-FLOWS.md) (15-package dependency graph, Active-Active vs. Leader-Elected matrix, 4 end-to-end Mermaid sequence flows), [`SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`](./SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) (8 threat actors, complete control→file→symbol→test defense-in-depth matrix, `user_prompt`/secret lifecycle invariants), and [`DEVELOPMENT-AND-TESTING-GUIDE.md`](./DEVELOPMENT-AND-TESTING-GUIDE.md) (`mise` cheat sheet, 7 subsystem extension recipes, 4 test tiers, and sandbox/local-model troubleshooting).
+- **Expanded ADR Audit Trail (`0008`–`0012`)**:
+  - Completed the ADR suite in `.agents/docs/adr/` with `0008` (stateless Streamable-HTTP MCP & verbatim JCS argument hashing), `0009` (strict JSON anti-smuggling across trust boundaries), `0010` (2-tier ECDSA P-256 PKI & DNS-SAN-only peer TLS 1.3), `0011` (Helm OCI distribution, `bjw-s-labs/common`, & offline schema composition for `GHSA-93vf-7wpc-3qjq`), and `0012` (4-tier layered testing & production-faithful `kind` E2E), indexed in `.agents/docs/adr/README.md`.

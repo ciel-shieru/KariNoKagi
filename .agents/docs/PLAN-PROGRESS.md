@@ -1,9 +1,10 @@
 # KariNoKagi — Implementation Progress Tracker
 
-**Last Updated:** 2026-12-29. **All Waves (Waves 1–4) and all 7 Phases of `PLAN.md` are 100% complete, independently reviewed, and committed on local `main`.**  
+**Last Updated:** 2026-12-29. **Waves 1–4 and all 7 Phases of `PLAN.md` are 100% complete, reviewed, and committed on local `main`; Wave 5 (`AGENTS.md`, deep agent docs, ADRs `0008`–`0012`, and production-faithful `kind` E2E CI) is in progress / pending `reviewer-w5` sign-off.**  
+**Agent Entrypoint:** [`AGENTS.md`](../../AGENTS.md) · **Deep Guides:** [`ARCHITECTURE-AND-FLOWS.md`](./ARCHITECTURE-AND-FLOWS.md) · [`SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`](./SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) · [`DEVELOPMENT-AND-TESTING-GUIDE.md`](./DEVELOPMENT-AND-TESTING-GUIDE.md)  
 **Source Plan:** [`PLAN.md`](./PLAN.md) (`karinokagi.jjgadgets.tech`, Go `1.27` via `mise.toml`)  
 **Engineering & Security Notes:** [`PLAN-COMMENTS.md`](./PLAN-COMMENTS.md)  
-**Architecture Decision Records:** [`adr/README.md`](./adr/README.md)  
+**Architecture Decision Records:** [`adr/README.md`](./adr/README.md) (`0001`–`0012`)  
 **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md) · [`REVIEWER-SEC.md`](./REVIEWER-SEC.md) · [`REVIEWER-CORE.md`](./REVIEWER-CORE.md) · [`REVIEWER-W3A.md`](./REVIEWER-W3A.md) · [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md) · [`REVIEWER-W4.md`](./REVIEWER-W4.md)
 
 ---
@@ -16,7 +17,8 @@
 | **Wave 2** | Admission webhook + VAP CEL tests, identity/attestation/peer RAM (`:8444`), 3 policy backends + 5-stage validator, LLM + human review + 6 notifiers | **Completed & Approved** | `reviewer-sec`, `reviewer-core` (Carbon High) | `029d633`, `3ae36ce`, `5ac1136`, `5c8837c` |
 | **Wave 3A** | NAR lifecycle reconciler, orphan/expiry sweeper, stateless Streamable-HTTP MCP server (5 tools) & lifecycle HTTP endpoints | **Completed & Approved** | `reviewer-w3a` (Neon High) | `61acf5a`, `beff99d` |
 | **Wave 3B** | `cmd/karinokagi` active-active HA entrypoint, `.gitignore`, multi-replica + hook + `kind` E2E suites | **Completed & Approved** | `reviewer-final` (Neon High) | `c64e1c2`, `864f2e3` |
-| **Wave 4** | `go mod tidy` promotion, `.agents/docs/` relocation & ADRs, user-facing `README.md`, OCI Helm chart (`deploy/helm/` on `bjw-s-labs/common` `5.5.2`, removing Kustomize `deploy/base` & `deploy/crds`) + OCI `cosign` release | **Completed & Approved** | `reviewer-w4` (Neon High) | `726914b`, `45b9c74`, `1aac0e0`, `96bebce` |
+| **Wave 4** | `go mod tidy` promotion, `.agents/docs/` relocation & ADRs `0001`–`0007`, user-facing `README.md`, OCI Helm chart (`deploy/helm/` on `bjw-s-labs/common` `5.5.2`, removing Kustomize `deploy/base` & `deploy/crds`) + OCI `cosign` release | **Completed & Approved** | `reviewer-w4` (Neon High) | `726914b`, `45b9c74`, `1aac0e0`, `96bebce`, `17cbac9` |
+| **Wave 5** | Root `AGENTS.md`, deep agent guides (`ARCHITECTURE-AND-FLOWS.md`, `SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`, `DEVELOPMENT-AND-TESTING-GUIDE.md`), ADRs `0008`–`0012` (+ parallel Wave 5 CI/E2E enhancements) | **Pending Review** | `reviewer-w5` (Neon High) | pending review |
 
 ---
 
@@ -42,6 +44,7 @@
 | `45b9c74` | `docs(agents): relocate plan/review docs to .agents/docs and add ADRs` | `plan-docs` | **Approved** (`reviewer-w4`, `#83`/`#94`) |
 | `1aac0e0` | `docs(readme): add user-facing overview, Helm OCI installation guide, and attributions` | `user-readme` | **Approved** (`reviewer-w4`, `#87`/`#94`) |
 | `96bebce` | `feat(helm,ci): migrate Kustomize manifests to bjw-s-labs common OCI Helm chart` | `helm-chart` | **Approved** (`reviewer-w4`, `#92`/`#94`) |
+| `17cbac9` | `docs(agents): record Wave 4 Helm/README commits and add REVIEWER-W4.md` | `coordinator` | Docs |
 
 ---
 
@@ -124,7 +127,8 @@
 | Rootless digest-pinned `Dockerfile` (`golang:1.27-bookworm` → `distroless/static-debian12:nonroot`, `65532:65532`) | `Dockerfile` | **Completed** | `manifests-ci` | `reviewer-foundation` (`#17`) | Digests verified live; `65f1029` |
 | OCI Helm chart on `bjw-s-labs/common` `5.5.2` + `$ref` schema composition (`values.karinokagi.schema.json` + `build-schema.sh`) + Kustomize removal + SHA-pinned CI/OCI `cosign` release | `deploy/helm/**`, `mise.toml`, `.github/workflows/**` | **Completed** | `helm-chart` | `reviewer-w4` (`#92`/`#94`) | `mise run helm-lint` PASS; `96bebce` |
 | User-facing `README.md` (Japanese **仮の鍵** explainer, overview, prerequisites, Helm OCI + `cosign` install guide, attributions) | `README.md` | **Completed** | `user-readme` | `reviewer-w4` (`#87`/`#94`) | Examples pass `helm template`; `1aac0e0` |
-| Internal plan/reviewer docs & 7 Architecture Decision Records | `.agents/docs/**`, `.agents/docs/adr/**` | **Completed** | `plan-docs` | `reviewer-w4` (`#83`/`#94`) | `45b9c74` (+ final Wave 4 sync) |
+| Internal plan/reviewer docs & ADRs `0001`–`0007` | `.agents/docs/**`, `.agents/docs/adr/0001–0007` | **Completed** | `plan-docs`, `coordinator` | `reviewer-w4` (`#83`/`#94`) | `45b9c74`, `17cbac9` |
+| Root `AGENTS.md`, deep agent guides (`ARCHITECTURE-AND-FLOWS.md`, `SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`, `DEVELOPMENT-AND-TESTING-GUIDE.md`) & ADRs `0008`–`0012` | `AGENTS.md`, `.agents/docs/**`, `.agents/docs/adr/0008–0012` | **Pending Review** | `agent-docs` | `reviewer-w5` | pending review |
 
 ---
 
