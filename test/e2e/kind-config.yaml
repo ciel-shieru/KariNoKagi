@@ -1,0 +1,13 @@
+# Multi-node kind cluster configuration for production-faithful KariNoKagi E2E tests.
+# Disables kindnet so Cilium CNI enforces real eBPF CiliumNetworkPolicy / NetworkPolicy
+# data-plane rules, and provides 2 worker nodes so KariNoKagi's HA Deployment
+# (replicas: 2, podAntiAffinity, topologySpreadConstraints, PDB minAvailable: 1)
+# schedules replicas across distinct nodes.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker

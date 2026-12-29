@@ -92,6 +92,11 @@ func TestKindClusterE2E(t *testing.T) {
 	runKubectl(t, kubectlBin, kubeconfigPath, "apply", "-f", crdPath)
 	runKubectl(t, kubectlBin, kubeconfigPath, "wait", "--for=condition=Established", "crd/networkaccessrequests.karinokagi.jjgadgets.tech", "--timeout=60s")
 	runKubectl(t, kubectlBin, kubeconfigPath, "apply", "-f", vapPath)
+	t.Cleanup(func() {
+		delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(delCtx, kubectlBin, "--kubeconfig", kubeconfigPath, "delete", "--ignore-not-found", "-f", vapPath).Run() //nolint:gosec // kubectl resolved via LookPath
+	})
 
 	ctx := context.Background()
 	enabledNSName := "knk-e2e-enabled-" + mustUUIDv4()[:8]

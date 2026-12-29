@@ -1,0 +1,132 @@
+name: E2E (kind Production Cluster)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-kind-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kind-production-e2e:
+    name: Production kind E2E (Cilium, cert-manager, HA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KIND_CLUSTER_NAME: karinokagi-e2e
+      CILIUM_CHART_VERSION: "1.20.6"
+      CERT_MANAGER_CHART_VERSION: "v1.22.0"
+      E2E_IMAGE_REPO: karinokagi
+      E2E_IMAGE_TAG: e2e
+      E2E_HELPER_IMAGE: public.ecr.aws/docker/library/python:3.12-alpine
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from mise.toml
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+
+      - name: Build production container image and pull E2E helper image
+        run: |
+          set -euo pipefail
+          docker build -t "${E2E_IMAGE_REPO}:${E2E_IMAGE_TAG}" .
+          docker pull "${E2E_HELPER_IMAGE}"
+
+      - name: Prepare and lint Helm chart
+        run: mise run helm-lint
+
+      - name: Create 3-node kind cluster and load container images
+        run: |
+          set -euo pipefail
+          mise exec -- kind create cluster \
+            --name "${KIND_CLUSTER_NAME}" \
+            --config test/e2e/kind-config.yaml
+          mise exec -- kind load docker-image "${E2E_IMAGE_REPO}:${E2E_IMAGE_TAG}" --name "${KIND_CLUSTER_NAME}"
+          mise exec -- kind load docker-image "${E2E_HELPER_IMAGE}" --name "${KIND_CLUSTER_NAME}"
+
+      - name: Install Cilium CNI and wait for cluster readiness
+        run: |
+          set -euo pipefail
+          mise exec -- helm upgrade --install cilium cilium \
+            --repo https://helm.cilium.io \
+            --version "${CILIUM_CHART_VERSION}" \
+            --namespace kube-system \
+            --set image.pullPolicy=IfNotPresent \
+            --set ipam.mode=kubernetes \
+            --set kubeProxyReplacement=false \
+            --set operator.replicas=1 \
+            --set hubble.enabled=false \
+            --timeout 5m
+          mise exec -- kubectl rollout status -n kube-system daemonset/cilium --timeout=240s
+          mise exec -- kubectl rollout status -n kube-system daemonset/cilium-envoy --timeout=240s
+          mise exec -- kubectl rollout status -n kube-system deployment/cilium-operator --timeout=240s
+          mise exec -- kubectl wait --for=condition=Ready nodes --all --timeout=240s
+          mise exec -- kubectl rollout status -n kube-system deployment/coredns --timeout=180s
+          mise exec -- kubectl wait --for=condition=Established crd/ciliumnetworkpolicies.cilium.io --timeout=60s
+
+      - name: Install cert-manager and wait for PKI readiness
+        run: |
+          set -euo pipefail
+          mise exec -- helm upgrade --install cert-manager cert-manager \
+            --repo https://charts.jetstack.io \
+            --version "${CERT_MANAGER_CHART_VERSION}" \
+            --namespace cert-manager \
+            --create-namespace \
+            --set crds.enabled=true \
+            --timeout 5m
+          mise exec -- kubectl rollout status -n cert-manager deployment/cert-manager --timeout=180s
+          mise exec -- kubectl rollout status -n cert-manager deployment/cert-manager-webhook --timeout=180s
+          mise exec -- kubectl rollout status -n cert-manager deployment/cert-manager-cainjector --timeout=180s
+          mise exec -- kubectl wait --for=condition=Established \
+            crd/certificates.cert-manager.io \
+            crd/issuers.cert-manager.io \
+            --timeout=60s
+
+      - name: Run production kind E2E test suite
+        env:
+          KIND_E2E: "1"
+          KIND_REUSE_CLUSTER: "1"
+          KIND_PROD_E2E: "1"
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          mise exec -- go test -tags=e2e -race -shuffle=on -count=1 -timeout=20m -v -run 'TestKind' ./test/e2e/...
+
+      - name: Dump Kubernetes diagnostics on failure
+        if: failure()
+        run: |
+          set +e
+          echo "=== Core Cluster Resources ==="
+          mise exec -- kubectl get nodes,pods,svc,endpointslices,pdb,validatingadmissionpolicies,mutatingwebhookconfigurations -A -o wide || true
+          echo "=== cert-manager Resources ==="
+          mise exec -- kubectl get certificates,issuers -A -o wide || true
+          echo "=== NetworkAccessRequests ==="
+          mise exec -- kubectl get nar -A -o wide || true
+          echo "=== CiliumNetworkPolicies ==="
+          mise exec -- kubectl get cnp -A -o wide || true
+          echo "=== Kubernetes NetworkPolicies ==="
+          mise exec -- kubectl get np -A -o wide || true
+          echo "=== Describe karinokagi Pods ==="
+          mise exec -- kubectl describe pods -n karinokagi || true
+          echo "=== karinokagi Logs ==="
+          mise exec -- kubectl logs -n karinokagi -l app.kubernetes.io/name=karinokagi --tail=200 --all-containers || true
+          echo "=== cert-manager Logs ==="
+          mise exec -- kubectl logs -n cert-manager -l app.kubernetes.io/instance=cert-manager --tail=100 --all-containers || true
+          echo "=== Recent Cluster Events ==="
+          mise exec -- kubectl get events -A --sort-by='.lastTimestamp' | tail -n 60 || true
+
+      - name: Delete kind cluster
+        if: always()
+        run: mise exec -- kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
