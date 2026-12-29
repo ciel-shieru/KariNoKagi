@@ -621,17 +621,8 @@ controllers:
 	}
 	assertInjectedProjectedToken(t, agentPod)
 
-	// Verify VAP denies pod-id tampering on UPDATE and pods/status UPDATE.
-	tampered := agentPod.DeepCopy()
-	tampered.Labels["karinokagi.jjgadgets.tech/pod-id"] = mustUUIDv4()
-	if err := k8sClient.Update(ctx, tampered); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected VAP Forbidden on Pod UPDATE tampering pod-id, got %v", err)
-	}
-	tamperedStatus := agentPod.DeepCopy()
-	tamperedStatus.Labels["karinokagi.jjgadgets.tech/pod-id"] = mustUUIDv4()
-	if err := k8sClient.Status().Update(ctx, tamperedStatus); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected VAP Forbidden on pods/status UPDATE tampering pod-id, got %v", err)
-	}
+	// Verify VAP denies pod-id tampering on UPDATE and pods/status UPDATE (retrying on 409 Conflict).
+	assertVAPRejectsPodIDTamper(t, ctx, k8sClient, client.ObjectKeyFromObject(agentPod))
 
 	waitForPodReady(t, kubectlBin, kubeconfigPath, agentNS, agentPod.Name, 120*time.Second)
 

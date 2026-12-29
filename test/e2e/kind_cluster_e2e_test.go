@@ -202,27 +202,10 @@ func TestKindClusterE2E(t *testing.T) {
 	}
 
 	// 2d. Verify VAP denies mutating pod-id / enrolled on UPDATE AND pods/status UPDATE.
-	tampered := agentPod.DeepCopy()
-	tampered.Labels["karinokagi.jjgadgets.tech/pod-id"] = mustUUIDv4()
-	if err := k8sClient.Update(ctx, tampered); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected VAP Forbidden when mutating pod-id on Pod UPDATE, got %v", err)
-	}
-	tamperedStatus := agentPod.DeepCopy()
-	tamperedStatus.Labels["karinokagi.jjgadgets.tech/pod-id"] = mustUUIDv4()
-	tamperedStatus.Status.Phase = corev1.PodRunning
-	if err := k8sClient.Status().Update(ctx, tamperedStatus); !apierrors.IsForbidden(err) {
-		t.Fatalf("expected VAP Forbidden when mutating pod-id via pods/status UPDATE, got %v", err)
-	}
+	assertVAPRejectsPodIDTamper(t, ctx, k8sClient, client.ObjectKeyFromObject(agentPod))
 
 	// Mark Pod Running (keeping immutable labels untouched) for TokenReview + Reconciler tests.
-	var livePod corev1.Pod
-	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(agentPod), &livePod); err != nil {
-		t.Fatalf("get livePod: %v", err)
-	}
-	livePod.Status.Phase = corev1.PodRunning
-	if err := k8sClient.Status().Update(ctx, &livePod); err != nil {
-		t.Fatalf("set livePod status Running: %v", err)
-	}
+	livePod := ensurePodRunningStatus(t, ctx, k8sClient, client.ObjectKeyFromObject(agentPod))
 
 	// 3. Verify live kube-apiserver CRD OpenAPI + CEL validation.
 	// 3a. Mismatched destinationType vs destination branch rejected by CRD CEL.
@@ -487,4 +470,83 @@ func tailLines(s string, maxLines int) string {
 		return strings.Join(lines, "\n")
 	}
 	return strings.Join(lines[len(lines)-maxLines:], "\n")
+}
+
+// assertVAPRejectsPodIDTamper verifies that live kube-apiserver ValidatingAdmissionPolicy
+// rejects mutating karinokagi.jjgadgets.tech/pod-id on both Pod UPDATE and pods/status UPDATE,
+// retrying fresh Gets on 409 Conflict when kube-scheduler or kubelet concurrently bumps
+// resourceVersion during Pod startup.
+func assertVAPRejectsPodIDTamper(t *testing.T, ctx context.Context, k8sClient client.Client, key client.ObjectKey) {
+	t.Helper()
+
+	const maxAttempts = 15
+
+	retryTamper := func(opName string, updateFn func(*corev1.Pod) error) {
+		t.Helper()
+		var lastErr error
+		for attempt := range maxAttempts {
+			var fresh corev1.Pod
+			if err := k8sClient.Get(ctx, key, &fresh); err != nil {
+				t.Fatalf("get Pod %s before %s tamper check: %v", key, opName, err)
+			}
+			if fresh.Labels == nil {
+				fresh.Labels = make(map[string]string)
+			}
+			fresh.Labels["karinokagi.jjgadgets.tech/pod-id"] = mustUUIDv4()
+			err := updateFn(&fresh)
+			if apierrors.IsForbidden(err) {
+				return
+			}
+			if apierrors.IsConflict(err) {
+				lastErr = err
+				if attempt+1 < maxAttempts {
+					time.Sleep(150 * time.Millisecond)
+				}
+				continue
+			}
+			t.Fatalf("expected VAP Forbidden when mutating pod-id on %s, got %v", opName, err)
+		}
+		t.Fatalf("exhausted %d attempts retrying Conflict on %s tamper check: %v", maxAttempts, opName, lastErr)
+	}
+
+	retryTamper("Pod UPDATE", func(p *corev1.Pod) error {
+		return k8sClient.Update(ctx, p)
+	})
+	retryTamper("pods/status UPDATE", func(p *corev1.Pod) error {
+		p.Status.Phase = corev1.PodRunning
+		return k8sClient.Status().Update(ctx, p)
+	})
+}
+
+// ensurePodRunningStatus sets Pod status.phase=Running (if not already Running) while
+// retrying fresh Gets on 409 Conflict caused by concurrent kube-scheduler/kubelet updates.
+func ensurePodRunningStatus(t *testing.T, ctx context.Context, k8sClient client.Client, key client.ObjectKey) corev1.Pod {
+	t.Helper()
+
+	const maxAttempts = 15
+	var lastErr error
+	for attempt := range maxAttempts {
+		var livePod corev1.Pod
+		if err := k8sClient.Get(ctx, key, &livePod); err != nil {
+			t.Fatalf("get livePod %s: %v", key, err)
+		}
+		if livePod.Status.Phase == corev1.PodRunning {
+			return livePod
+		}
+		livePod.Status.Phase = corev1.PodRunning
+		err := k8sClient.Status().Update(ctx, &livePod)
+		if err == nil {
+			return livePod
+		}
+		if apierrors.IsConflict(err) {
+			lastErr = err
+			if attempt+1 < maxAttempts {
+				time.Sleep(150 * time.Millisecond)
+			}
+			continue
+		}
+		t.Fatalf("set livePod %s status Running: %v", key, err)
+	}
+	t.Fatalf("exhausted %d attempts setting livePod %s status Running: %v", maxAttempts, key, lastErr)
+	return corev1.Pod{}
 }
