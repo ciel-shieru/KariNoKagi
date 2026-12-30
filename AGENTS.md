@@ -11,7 +11,7 @@
 ├── AGENTS.md                       # You are here — non-negotiable rules, traps & doc index
 ├── README.md                       # User-facing overview, Helm OCI + cosign install guide
 ├── mise.toml                       # SOLE dev/CI/E2E toolchain manager & task runner
-├── go.mod / go.sum                 # Go 1.27.0 module (15 packages, 14 direct requires)
+├── go.mod / go.sum                 # Go 1.27.5 module (15 packages, 14 direct requires)
 ├── Dockerfile                      # Multi-arch digest-pinned distroless rootless (65532:65532)
 ├── api/v1alpha1/                   # NetworkAccessRequest (NAR) CRD Go types & DeepCopy
 ├── cmd/karinokagi/                 # Active-Active HA manager wiring, :8080/:8443/:8444 servers
@@ -54,7 +54,7 @@
    - Verified `user_prompt` exists **only in RAM** (`attest.MemoryStore`, `attest.PromptStore`, in-flight `llm.ReviewInput`, and `GET /review/{ns}/{name}` HTML rendering). It MUST NEVER be stored in `NetworkAccessRequest` CRs, Kubernetes `Secret`s, ConfigMaps, disk (except local 0600 temp files in the agent pod shredded on turn/session end), external chat/webhook alerts, or logs.
    - Wrap all credentials in closure-backed `logging.Secret` (`internal/logging/logging.go`). Implement value-receiver `LogValue()`, `String()`, and `GoString()` redaction on any struct carrying prompts or tokens (`VerifiedCaller`, `AttestRequest`, `attest.Record`, `peer.PromptResponse`).
    - Return **static error strings** from LLM output parsing (`parseStrictDecision`) and scrub `*url.Error` / callback tokens (`sanitizeNotifyError`) so untrusted input or secrets never reflect into `slog`.
-3. **Go 1.27 Idiomatic, DRY, Idempotent Code:** Target `go 1.27.0` (`mise` `1.27.5`). Prefer stdlib (`log/slog`, `net/netip`, `http.ServeMux` method/path patterns, `slices`, `maps`, `math/rand/v2`, `html/template`, `crypto/subtle`). Never introduce unapproved dependencies; keep `go mod verify` and `go mod tidy -diff` spotless.
+3. **Go 1.27 Idiomatic, DRY, Idempotent Code:** Target `go 1.27.5` (`mise` `1.27.5`). Prefer stdlib (`log/slog`, `net/netip`, `http.ServeMux` method/path patterns, `slices`, `maps`, `math/rand/v2`, `html/template`, `crypto/subtle`). Never introduce unapproved dependencies; keep `go mod verify` and `go mod tidy -diff` spotless.
 4. **`mise` (`mise.toml`) Is the SOLE Toolchain Manager:** Run every Go, Helm, lint, vulncheck, hook, and E2E command via `mise run <task>` or `mise exec -- <cmd>`. Never rely on ambient system binaries or bypass `CGO_ENABLED=1` on `-race` tests.
 5. **TDD-First & Full Verification Gates:** Write failing unit tests before or alongside every behavioral change. Before handing off or committing, ALL relevant gates MUST pass:
    - `mise run verify` and `mise exec -- go mod tidy -diff`

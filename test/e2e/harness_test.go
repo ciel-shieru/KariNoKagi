@@ -1893,7 +1893,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func(
 }
 
 // invokeMutatePodHTTPS sends a real AdmissionReview POST /mutate-pod over TLS 1.3
-// verified against the 2-tier ECDSA CA and applies the returned RFC 6902 JSONPatch.
+// verified against the 2-tier ML-DSA-87 CA (or the parameterized ECDSA legacy CA) and applies the returned RFC 6902 JSONPatch.
 func (c *e2eCluster) invokeMutatePodHTTPS(rep *e2eReplica, pod *corev1.Pod) *corev1.Pod {
 	c.t.Helper()
 	rawPod, err := json.Marshal(pod)
