@@ -116,8 +116,10 @@ This section extends the Wave 4 charter to the post-quantum split-PKI migration.
 - The legacy single `karinokagi.certManager.tlsSecretName` override is removed and intentionally NOT aliased.
 - Migration requires a clean rollout/reinstall so all `replicas: 2` pods pick up the new peer CA bundle simultaneously; a partial rollout with mixed old/new CAs fails closed by design. Stale objects are deleted only after cutover (`NOTES.txt` documents the exact `kubectl delete` list).
 
-### 3.6 Findings (pending independent review)
+### 3.6 Findings (independently reviewed — signed off 1.0/6.0, 2026-12-30)
 
 | # | Severity | Scope | Root cause / failure mode | Required fix | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| PQC-1 | — | `deploy/helm/templates/cert-manager.yaml`, `internal/peer/tls.go`, `test/e2e/pqc_tls_test.go`, kind K8s 1.38 workflow | Split-PKI migration lands the webhook/peer chain split, CNSA 2.0 `:8444` enforcement, and K8s 1.38 kind baseline. | Independent reviewer walks §3.1–§3.5 against rendered `helm template` output and committed code before sign-off. | **Pending review** (`impl-docs` docs + reviewer sign-off) |
+| PQC-1 | — | `deploy/helm/templates/cert-manager.yaml`, `internal/peer/tls.go`, `test/e2e/pqc_tls_test.go`, kind K8s 1.38 workflow | Split-PKI migration lands the webhook/peer chain split, CNSA 2.0 `:8444` enforcement, and K8s 1.38 kind baseline. | Independent reviewer walked §3.1–§3.5 against rendered `helm template` output and committed code — completed, signed off 2026-12-30. | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)**; plan coverage 7/7; all gates PASS (sole failure documented as a pre-existing macOS bash-3.2 environment issue, not a wave regression); security audit PASS. |
+
+**Sign-off (2026-12-30):** independent reviewer graded the PQC PKI migration wave (`0c2f9d4`, `d7df8d4`, `7679eaf`, `8247dcd`, `cd224d9`, `001c8ae`) **1.0/6.0 (best)** — "SIGNED OFF — zero required changes"; plan coverage 7/7; all verification gates pass; security audit PASS.
