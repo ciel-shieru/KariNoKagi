@@ -30,14 +30,76 @@ Running autonomous AI agents inside Kubernetes creates an uncomfortable trade-of
 
 Before installing KariNoKagi with Helm, make sure your cluster has:
 
-1. **Kubernetes `>= 1.31`**: Required for GA `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`) and the chart's `bjw-s-labs/common` v5.5.2 baseline.
+1. **Kubernetes `>= 1.31`**: Required for GA `ValidatingAdmissionPolicy` (`admissionregistration.k8s.io/v1`) and the chart's `bjw-s-labs/common` v5.5.2 baseline. The default **post-quantum TLS baseline requires Kubernetes 1.38+** (`kube-apiserver` 1.38+ verifies ML-DSA serving certificates); on Kubernetes 1.37 and below apply the documented manual webhook override in [Post-Quantum TLS Baseline](#post-quantum-tls-baseline-pqc-pki) below.
 2. **A supported network policy CNI / controller** matching your chosen `karinokagi.networkPolicyKind`:
    - `cilium` *(default)*: [Cilium](https://cilium.io/) (required if agents request FQDN/hostname destinations).
    - `kubernetes`: Any CNI that enforces standard Kubernetes `NetworkPolicy` (supports CIDR and pod/namespace destinations).
    - `kube-network-policies`: [kube-network-policies](https://github.com/kubernetes-sigs/kube-network-policies) / SIG-Network `ClusterNetworkPolicy` (`v1beta1` or `v1alpha2`).
-3. **`cert-manager`**: Required by default (`karinokagi.certManager.enabled: true`) to automatically manage the 2-tier ECDSA P-256 PKI for the admission webhook and internal peer TLS 1.3 mesh. *(Optional if you set `karinokagi.certManager.enabled: false` and supply your own TLS Secret and `karinokagi.webhook.caBundle`.)*
+3. **`cert-manager` v1.22+**: Required by default (`karinokagi.certManager.enabled: true`) to automatically manage **two isolated 2-tier PKIs** — the admission webhook chain (`:8443 /mutate-pod`) and the internal peer TLS 1.3 mesh chain (`:8444`) — both defaulting to **ML-DSA-87** ([ADR 0013](./.agents/docs/adr/0013-post-quantum-split-pki-mldsa87-baseline.md)). The default ML-DSA-87 PKI requires the cert-manager `MLDSAPrivateKeys` feature gate enabled on **both** components: the controller (`featureGates=MLDSAPrivateKeys=true`) and the webhook (`webhook.featureGates=MLDSAPrivateKeys=true`). **Without the gate the split-PKI `Certificate`s never become Ready and the fail-closed KariNoKagi controller never starts.** *(Optional if you set `karinokagi.certManager.enabled: false` and supply your own TLS Secrets and `karinokagi.webhook.caBundle`.)*
 4. **Helm v3 or v4** with OCI registry support.
 5. **Sigstore `cosign`** *(optional, recommended)* to verify the signed OCI Helm chart, container image, and SPDX SBOM attestations before deploying.
+
+---
+
+## Post-Quantum TLS Baseline (PQC PKI)
+
+Since [ADR 0013](./.agents/docs/adr/0013-post-quantum-split-pki-mldsa87-baseline.md) (and the authoritative migration spec in [.agents/docs/PLAN-PQC-PKI-MIGRATION.md](./.agents/docs/PLAN-PQC-PKI-MIGRATION.md)), KariNoKagi ships **two completely isolated 2-tier cert-manager PKIs** — a `webhook` chain serving `:8443 /mutate-pod` and a `peer` chain serving the `:8444` replica-to-replica RAM mesh — so a compromised webhook leaf can never authenticate as an HA peer. Both chains default to **ML-DSA-87** (`algorithm: MLDSA`, `size: 87`, `rotationPolicy: Always`).
+
+### Default Baseline (Kubernetes 1.38+, Go 1.27.5+, cert-manager v1.22+)
+
+| Component | Requirement |
+| :--- | :--- |
+| Kubernetes | **1.38+** — `kube-apiserver` 1.38+ verifies ML-DSA MutatingWebhookConfiguration serving certificates. |
+| Go | **1.27.5+** (`go.mod`, `mise.toml`, build images) — Go 1.27.4 has an ML-DSA middlebox interop bug; 1.27.5 fixes it and carries updated TLS 1.3 key-share ordering. |
+| cert-manager | **v1.22+** with the `MLDSAPrivateKeys` feature gate on **both** the controller (`featureGates=MLDSAPrivateKeys=true`) and the webhook (`webhook.featureGates=MLDSAPrivateKeys=true`). Without the gate the split-PKI `Certificate`s never become Ready and the fail-closed controller never starts. |
+
+**CNSA 2.0 alignment on `:8444`:** the peer mesh enforces CNSA 2.0 **in code** — `MinVersion: tls.VersionTLS13`, `CurvePreferences: [tls.MLKEM1024, tls.SecP384r1MLKEM1024]` (ML-KEM-1024 / hybrid with P-384), and a `VerifyConnection` policy requiring a pure ML-DSA-87 verified peer chain (DNS-SAN verification preserved). There is intentionally **no global `GODEBUG=tlsauth=...`** on the controller container; the controller API client (`client-go` → `kube-apiserver`) stays cluster-managed.
+
+### Override: Kubernetes ≤ 1.37 (webhook chain only)
+
+`kube-apiserver` ≤ 1.37 cannot verify ML-DSA certificates, so on those clusters flip **only** the webhook chain to ECDSA P-521 — the peer `:8444` chain stays ML-DSA-87 (peer verification is KariNoKagi code, not `kube-apiserver`):
+
+```yaml
+karinokagi:
+  tls:
+    webhook:
+      algorithm: ECDSA
+      size: 521
+```
+
+(equivalently `--set karinokagi.tls.webhook.algorithm=ECDSA --set karinokagi.tls.webhook.size=521`). This flips only the webhook chain (root CA + serving cert); `:8444` remains ML-DSA-87.
+
+### Override: cert-manager < v1.22 (or gate disabled) — peer chain
+
+If your cert-manager is older than v1.22 or you cannot enable `MLDSAPrivateKeys`, the peer chain also needs an explicit fallback. Override the peer chain **and** relax the in-code `:8444` policy (both required; the relaxation still fails closed on anything that is not ECDSA P-521):
+
+```yaml
+karinokagi:
+  tls:
+    peer:
+      algorithm: ECDSA
+      size: 521
+
+# Relax the in-code :8444 VerifyConnection policy (Go default is true = ML-DSA-87 required):
+controllers:
+  karinokagi:
+    containers:
+      karinokagi:
+        env:
+          PEER_TLS_REQUIRE_MLDASA87: "false"   # or the flag --peer-tls-require-mldsa87=false
+```
+
+The default is `PEER_TLS_REQUIRE_MLDASA87=true` (ML-DSA-87 required); setting it to `false` relaxes the `:8444` `VerifyConnection` policy to **ECDSA P-521 ONLY** — every other key algorithm still fails closed.
+
+### Upgrading an existing P-256 cluster
+
+The split PKI deliberately uses **new Secret names** — `karinokagi-webhook-tls`, `karinokagi-peer-tls`, `karinokagi-webhook-ca-secret`, `karinokagi-peer-ca-secret` — so the upgrade never collides with stale P-256 Secrets mid-rollout. Migration requires a **clean rollout/reinstall** so all `replicas: 2` pods pick up the new peer CA bundle simultaneously (a partial rollout with mixed old/new CAs **fails closed by design**). The legacy single `karinokagi.certManager.tlsSecretName` override was removed with the shared PKI and is intentionally not aliased. After verifying the new Secrets, delete the stale objects:
+
+```bash
+kubectl -n karinokagi delete secret,certificate,issuer \
+  <fullname>-tls <fullname>-ca-secret <fullname>-ca <fullname>-ca-issuer \
+  <fullname>-serving-cert --ignore-not-found
+```
 
 ---
 
@@ -190,7 +252,10 @@ All KariNoKagi settings live under `karinokagi.*` in [`deploy/helm/values.yaml`]
 | `karinokagi.blockedCIDRs` | *(built-in)* | Override blocked destination CIDRs (defaults block RFC1918, metadata, loopback, multicast, IPv6-mapped/NAT64; CGNAT `100.64.0.0/10` is allowed). |
 | `karinokagi.blockedFQDNPatterns` | *(built-in)* | Override blocked FQDN patterns (defaults block `*`, `localhost`, `*.localhost`, `cluster.local`, `*.cluster.local`, `*.internal`). |
 | `karinokagi.blockedTargetNamespaces` | `[]` | Additional blocked destination namespaces (`kube-system` and KariNoKagi's own namespace are always blocked). |
-| `karinokagi.certManager.enabled` | `true` | Provision 2-tier ECDSA P-256 `cert-manager` issuers and serving certificate automatically. |
+| `karinokagi.certManager.enabled` | `true` | Provision the two isolated 2-tier `cert-manager` PKIs (webhook + peer chains, [ADR 0013](./.agents/docs/adr/0013-post-quantum-split-pki-mldsa87-baseline.md)) with `rotationPolicy: Always` automatically. Requires cert-manager v1.22+ with `MLDSAPrivateKeys=true` on controller and webhook for the ML-DSA-87 default. |
+| `karinokagi.tls.webhook.algorithm` / `size` | `MLDSA` / `87` | Webhook chain (`:8443 /mutate-pod`) key algorithm and size. Set `ECDSA` / `521` as the manual override on Kubernetes ≤ 1.37 (flips only the webhook chain; the peer chain stays ML-DSA-87). |
+| `karinokagi.tls.peer.algorithm` / `size` | `MLDSA` / `87` | Peer chain (`:8444` RAM mesh) key algorithm and size. Override to `ECDSA` / `521` only for cert-manager < v1.22 or when `MLDSAPrivateKeys` is disabled - and then also set `PEER_TLS_REQUIRE_MLDASA87=false` (`--peer-tls-require-mldsa87=false`) to relax the in-code policy to ECDSA P-521 only (still fail-closed otherwise). |
+| `karinokagi.tls.webhook.secretName` / `karinokagi.tls.peer.secretName` | `""` | Bring-your-own serving TLS Secret names (required with `karinokagi.certManager.enabled: false`). The legacy single `karinokagi.certManager.tlsSecretName` override was removed with the shared P-256 PKI. |
 | `karinokagi.webhook.failurePolicy` | `"Fail"` | Admission failure policy for the mutating pod webhook (fail-closed by default). |
 | `karinokagi.validatingAdmissionPolicy.failurePolicy` | `"Fail"` | Admission failure policy for the cluster-wide `ValidatingAdmissionPolicy`. |
 

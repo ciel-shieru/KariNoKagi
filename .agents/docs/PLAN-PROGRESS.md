@@ -1,10 +1,10 @@
 # KariNoKagi — Implementation Progress Tracker
 
-**Last Updated:** 2026-12-29. **Waves 1–4 and all 7 Phases of `PLAN.md` are 100% complete, reviewed, and committed on local `main`; Wave 5 (`AGENTS.md`, deep agent docs, ADRs `0008`–`0012`, and production-faithful `kind` E2E CI) is in progress / pending `reviewer-w5` sign-off.**  
+**Last Updated:** 2026-12-30. **Waves 1–4 and all 7 Phases of `PLAN.md` are 100% complete, reviewed, and committed on local `main`; Wave 5 (`AGENTS.md`, deep agent docs, ADRs `0008`–`0012`, and production-faithful `kind` E2E CI) is in progress / pending `reviewer-w5` sign-off. The post-Wave-5 PQC PKI migration wave (ADR `0013`, split ML-DSA-87 PKI, CNSA 2.0 `:8444` enforcement, e2e + kind K8s 1.38 workflow, docs) is committed as `0c2f9d4`, `d7df8d4`, `7679eaf`, `8247dcd` (+ docs commit) and is pending independent review.**  
 **Agent Entrypoint:** [`AGENTS.md`](../../AGENTS.md) · **Deep Guides:** [`ARCHITECTURE-AND-FLOWS.md`](./ARCHITECTURE-AND-FLOWS.md) · [`SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`](./SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) · [`DEVELOPMENT-AND-TESTING-GUIDE.md`](./DEVELOPMENT-AND-TESTING-GUIDE.md)  
 **Source Plan:** [`PLAN.md`](./PLAN.md) (`karinokagi.jjgadgets.tech`, Go `1.27` via `mise.toml`)  
 **Engineering & Security Notes:** [`PLAN-COMMENTS.md`](./PLAN-COMMENTS.md)  
-**Architecture Decision Records:** [`adr/README.md`](./adr/README.md) (`0001`–`0012`)  
+**Architecture Decision Records:** [`adr/README.md`](./adr/README.md) (`0001`–`0013`)  
 **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md) · [`REVIEWER-SEC.md`](./REVIEWER-SEC.md) · [`REVIEWER-CORE.md`](./REVIEWER-CORE.md) · [`REVIEWER-W3A.md`](./REVIEWER-W3A.md) · [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md) · [`REVIEWER-W4.md`](./REVIEWER-W4.md)
 
 ---
@@ -19,6 +19,7 @@
 | **Wave 3B** | `cmd/karinokagi` active-active HA entrypoint, `.gitignore`, multi-replica + hook + `kind` E2E suites | **Completed & Approved** | `reviewer-final` (Neon High) | `c64e1c2`, `864f2e3` |
 | **Wave 4** | `go mod tidy` promotion, `.agents/docs/` relocation & ADRs `0001`–`0007`, user-facing `README.md`, OCI Helm chart (`deploy/helm/` on `bjw-s-labs/common` `5.5.2`, removing Kustomize `deploy/base` & `deploy/crds`) + OCI `cosign` release | **Completed & Approved** | `reviewer-w4` (Neon High) | `726914b`, `45b9c74`, `1aac0e0`, `96bebce`, `17cbac9` |
 | **Wave 5** | Root `AGENTS.md`, deep agent guides (`ARCHITECTURE-AND-FLOWS.md`, `SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`, `DEVELOPMENT-AND-TESTING-GUIDE.md`), ADRs `0008`–`0012` (+ parallel Wave 5 CI/E2E enhancements) | **Pending Review** | `reviewer-w5` (Neon High) | pending review |
+| **PQC PKI Migration Wave** | ADR `0013` post-quantum split PKI; Helm chart split into isolated 2-tier ML-DSA-87 webhook (`:8443`) + peer (`:8444`) chains with K8s ≤ 1.37 webhook-only ECDSA P-521 override and cert-manager < v1.22 peer fallback (`PEER_TLS_REQUIRE_MLDASA87=false`); Go 1.27.5 CNSA 2.0 in-code enforcement on `:8444` (ML-KEM-1024/SecP384r1MLKEM1024 + ML-DSA-87 `VerifyConnection`); `internal/peer/tls_cnsa_test.go` + `test/e2e/pqc_tls_test.go` + hardened Helm invariants; kind K8s 1.38 E2E workflow with cert-manager `MLDSAPrivateKeys` gates; Step 4 documentation & upgrade notes ([`PLAN-PQC-PKI-MIGRATION.md`](./PLAN-PQC-PKI-MIGRATION.md)) | **Committed — pending independent review** | pending (`impl-docs` docs + reviewer sign-off) | `0c2f9d4`, `d7df8d4`, `7679eaf`, `8247dcd`, docs commit (pending) |
 
 ---
 
@@ -45,6 +46,11 @@
 | `1aac0e0` | `docs(readme): add user-facing overview, Helm OCI installation guide, and attributions` | `user-readme` | **Approved** (`reviewer-w4`, `#87`/`#94`) |
 | `96bebce` | `feat(helm,ci): migrate Kustomize manifests to bjw-s-labs common OCI Helm chart` | `helm-chart` | **Approved** (`reviewer-w4`, `#92`/`#94`) |
 | `17cbac9` | `docs(agents): record Wave 4 Helm/README commits and add REVIEWER-W4.md` | `coordinator` | Docs |
+| `0c2f9d4` | `docs(adr): add ADR 0013 post-quantum split PKI with ML-DSA-87 K8s 1.38 baseline` | `impl-pqc` | **Pending review** |
+| `d7df8d4` | `feat(helm): split PQC PKI into isolated ML-DSA-87 webhook and peer chains` | `impl-pqc` | **Pending review** |
+| `7679eaf` | `feat(peer,cmd): enforce CNSA 2.0 ML-DSA-87 peer TLS with Go 1.27.5 baseline` | `impl-pqc` | **Pending review** |
+| `8247dcd` | `test(e2e,ci): exercise ML-DSA-87 PQC PKI in e2e and kind K8s 1.38 workflow` | `impl-pqc` | **Pending review** |
+| *(pending)* | `docs(pqc): Step 4 documentation & upgrade notes (README PQC baseline, PLAN-PQC-PKI-MIGRATION.md, deep-guide/ADR-index updates)` | `impl-docs` | **Pending review** |
 
 ---
 
