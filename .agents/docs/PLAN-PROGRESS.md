@@ -52,7 +52,7 @@
 | `8247dcd` | `test(e2e,ci): exercise ML-DSA-87 PQC PKI in e2e and kind K8s 1.38 workflow` | `impl-pqc` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `cd224d9` | `docs(pqc): Step 4 documentation & upgrade notes (README PQC baseline, PLAN-PQC-PKI-MIGRATION.md, deep-guide/ADR-index updates)` | `impl-docs` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `001c8ae` | `docs(pqc): apply review follow-ups (Go 1.27.5 references, ledger SHA, harness comment)` | `fix-review` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
-| pending commit | `ci(workflows): unify build abstraction & release-published signing per ADR 0014 (build.yaml new, release.yaml rewritten, ci.yaml workflow_call, actionlint gate, docs)` | `implementer` (ADR 0014) | Pending review |
+| `d8ae152` (+ fix `6537dfe`) | `ci(workflows): unify build abstraction & release-published signing per ADR 0014 (build.yaml new, release.yaml rewritten, ci.yaml workflow_call, actionlint gate, docs)` | `implementer` (ADR 0014) | **Approved — review signed off 1.0/6.0 (2026-12-30, round 2, zero required changes) + security audit CLEAN (F-1/I-4 fixed in `6537dfe`)** |
 
 ---
 
