@@ -554,7 +554,9 @@ func WireManager(ctx context.Context, cfg *config.Config, logger *slog.Logger, m
 	}
 
 	// Active-Active peer TLS reloader, EndpointSlice discovery, peer auth, server, and client.
-	certReloader, err := peer.NewCertReloader(cfg.PeerCertDir, logger)
+	// The CNSA 2.0 policy (ADR 0013) is config-driven: --peer-tls-require-mldsa87
+	// (default true) enforces ML-DSA-87 peer chains; false relaxes to ECDSA P-521 only.
+	certReloader, err := peer.NewCertReloaderWithPolicy(cfg.PeerCertDir, cfg.PeerTLSRequireMLDSA87, logger)
 	if err != nil {
 		return fmt.Errorf("init peer cert reloader: %w", err)
 	}

@@ -102,6 +102,7 @@ type Config struct {
 	PeerCertDir           string   `env:"PEER_CERT_DIR"`
 	PeerTokenPath         string   `env:"PEER_TOKEN_PATH"`
 	PeerHeadlessService   string   `env:"PEER_HEADLESS_SERVICE"`
+	PeerTLSRequireMLDSA87 bool     `env:"PEER_TLS_REQUIRE_MLDASA87"`
 	MetricsListenAddr     string   `env:"METRICS_LISTEN_ADDR"`
 	HealthProbeAddr       string   `env:"HEALTH_PROBE_ADDR"`
 	PublicBaseURL         string   `env:"PUBLIC_BASE_URL"`
@@ -247,6 +248,7 @@ func DefaultConfig() *Config {
 		PeerCertDir:              "/tmp/k8s-webhook-server/serving-certs",
 		PeerTokenPath:            "/var/run/secrets/karinokagi/peer/token",
 		PeerHeadlessService:      "karinokagi-peer",
+		PeerTLSRequireMLDSA87:    true,
 		MetricsListenAddr:        ":8081",
 		HealthProbeAddr:          ":8082",
 		LeaderElectionEnabled:    true,
@@ -328,6 +330,7 @@ func bindAndParseFlags(cfg *Config, args []string) error {
 	fs.StringVar(&cfg.PeerCertDir, "peer-cert-dir", cfg.PeerCertDir, "Directory containing peer HTTPS TLS cert and key")
 	fs.StringVar(&cfg.PeerTokenPath, "peer-token-path", cfg.PeerTokenPath, "Path to projected ServiceAccount token for peer authentication")
 	fs.StringVar(&cfg.PeerHeadlessService, "peer-headless-service", cfg.PeerHeadlessService, "Headless Service name for peer EndpointSlice discovery")
+	fs.BoolVar(&cfg.PeerTLSRequireMLDSA87, "peer-tls-require-mldsa87", cfg.PeerTLSRequireMLDSA87, "Require ML-DSA-87 peer certificate chains on :8444 (false only for the documented ECDSA P-521 legacy override)")
 	fs.StringVar(&cfg.MetricsListenAddr, "metrics-listen-addr", cfg.MetricsListenAddr, "Metrics listen address")
 	fs.StringVar(&cfg.HealthProbeAddr, "health-probe-addr", cfg.HealthProbeAddr, "Health probe listen address")
 	fs.StringVar(&cfg.PublicBaseURL, "public-base-url", cfg.PublicBaseURL, "Base URL for signed HTML review card and callback links")

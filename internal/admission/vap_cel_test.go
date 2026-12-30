@@ -882,35 +882,73 @@ func TestHelmChartRenderingAndSecurityInvariants(t *testing.T) {
 		}
 	}
 
-	// 2-tier ECDSA P-256 cert-manager PKI with DNS SANs only (zero IP SANs).
-	if len(issuers) != 2 || len(certs) != 2 {
-		t.Fatalf("expected 2 cert-manager Issuers and 2 Certificates, got %d issuers and %d certs", len(issuers), len(certs))
+	// Two isolated 2-tier ML-DSA-87 cert-manager PKIs (ADR 0013): a webhook
+	// chain and a peer chain, each selfsigned-bootstrap -> root CA (Certificate)
+	// -> CA Issuer -> serving Certificate, DNS SANs only (zero IP SANs).
+	if len(issuers) != 3 || len(certs) != 4 {
+		t.Fatalf("expected 3 cert-manager Issuers and 4 Certificates (split webhook+peer PKI), got %d issuers and %d certs", len(issuers), len(certs))
 	}
-	foundLeafCert := false
+	issuerNames := make(map[string]bool, len(issuers))
+	for _, issuer := range issuers {
+		issuerNames[issuer.GetName()] = true
+	}
+	for _, want := range []string{"karinokagi-selfsigned", "karinokagi-webhook-ca-issuer", "karinokagi-peer-ca-issuer"} {
+		if !issuerNames[want] {
+			t.Errorf("expected Issuer %s in rendered chart", want)
+		}
+	}
+	foundWebhookLeaf, foundPeerLeaf := false, false
 	for _, cert := range certs {
 		isCA, _, _ := unstructured.NestedBool(cert.Object, "spec", "isCA")
 		alg, _, _ := unstructured.NestedString(cert.Object, "spec", "privateKey", "algorithm")
 		size, _, _ := unstructured.NestedInt64(cert.Object, "spec", "privateKey", "size")
-		if alg != "ECDSA" || size != 256 {
-			t.Errorf("Certificate %s must use ECDSA P-256, got %s/%d", cert.GetName(), alg, size)
+		if alg != "MLDSA" || size != 87 {
+			t.Errorf("Certificate %s must use ML-DSA-87, got %s/%d", cert.GetName(), alg, size)
+		}
+		// ADR 0013: MLDSA Certificates omit signatureAlgorithm/encoding, rotate
+		// Always, and no Certificate may request key encipherment (signature-only).
+		if _, found, _ := unstructured.NestedString(cert.Object, "spec", "privateKey", "signatureAlgorithm"); found {
+			t.Errorf("Certificate %s must omit signatureAlgorithm for MLDSA", cert.GetName())
+		}
+		if _, found, _ := unstructured.NestedString(cert.Object, "spec", "privateKey", "encoding"); found {
+			t.Errorf("Certificate %s must omit encoding for MLDSA", cert.GetName())
+		}
+		if rotation, _, _ := unstructured.NestedString(cert.Object, "spec", "privateKey", "rotationPolicy"); rotation != "Always" {
+			t.Errorf("Certificate %s rotationPolicy = %q, want Always", cert.GetName(), rotation)
+		}
+		if usages, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "usages"); slices.Contains(usages, "key encipherment") {
+			t.Errorf("Certificate %s must not request key encipherment: %v", cert.GetName(), usages)
+		}
+		if ips, found, _ := unstructured.NestedStringSlice(cert.Object, "spec", "ipAddresses"); found && len(ips) > 0 {
+			t.Errorf("Certificate %s must have zero IP SANs, got %v", cert.GetName(), ips)
 		}
 		if !isCA {
-			foundLeafCert = true
-			if ips, found, _ := unstructured.NestedStringSlice(cert.Object, "spec", "ipAddresses"); found && len(ips) > 0 {
-				t.Errorf("Leaf Certificate must have zero IP SANs, got %v", ips)
-			}
 			dnsNames, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames")
-			if !slices.Contains(dnsNames, "karinokagi.karinokagi.svc") || !slices.Contains(dnsNames, "*.karinokagi-peer.karinokagi.svc") {
-				t.Errorf("Leaf Certificate missing expected DNS SANs: %v", dnsNames)
+			switch cert.GetName() {
+			case "karinokagi-webhook-serving-cert":
+				foundWebhookLeaf = true
+				if !slices.Contains(dnsNames, "karinokagi.karinokagi.svc") {
+					t.Errorf("webhook leaf missing webhook Service DNS SAN: %v", dnsNames)
+				}
+			case "karinokagi-peer-serving-cert":
+				foundPeerLeaf = true
+				for _, want := range []string{"karinokagi-peer.karinokagi.svc", "*.karinokagi-peer.karinokagi.svc"} {
+					if !slices.Contains(dnsNames, want) {
+						t.Errorf("peer leaf missing expected DNS SAN %q: %v", want, dnsNames)
+					}
+				}
+			default:
+				t.Errorf("unexpected non-CA Certificate %s in rendered chart", cert.GetName())
 			}
 		}
 	}
-	if !foundLeafCert {
-		t.Error("leaf serving Certificate not found")
+	if !foundWebhookLeaf || !foundPeerLeaf {
+		t.Errorf("expected both webhook and peer serving leaf Certificates, found webhook=%v peer=%v", foundWebhookLeaf, foundPeerLeaf)
 	}
 
 	// MutatingWebhookConfiguration fail-closed invariants.
-	if webhook.Annotations["cert-manager.io/inject-ca-from"] != "karinokagi/karinokagi-serving-cert" {
+	// ADR 0013: inject-ca-from points strictly at the isolated webhook root CA.
+	if webhook.Annotations["cert-manager.io/inject-ca-from"] != "karinokagi/karinokagi-webhook-root-ca" {
 		t.Errorf("unexpected webhook inject-ca-from annotation: %v", webhook.Annotations)
 	}
 	if len(webhook.Webhooks) != 1 {
