@@ -1063,3 +1063,98 @@ func TestHelmChartRenderingAndSecurityInvariants(t *testing.T) {
 		}
 	})
 }
+
+// TestHelmChartWebhookLegacyECDSAOverride proves the ADR 0013 K8s<=1.37 legacy
+// override: --set karinokagi.tls.webhook.algorithm=ECDSA --set
+// karinokagi.tls.webhook.size=521 flips ONLY the webhook chain (root CA +
+// serving cert) to ECDSA P-521 with rotationPolicy Always, while the peer chain
+// stays ML-DSA-87 (peer verification is KariNoKagi code, not kube-apiserver, so
+// it needs no legacy fallback). The webhook inject-ca-from annotation must keep
+// pointing at the isolated webhook root CA, and no Certificate may request key
+// encipherment (signature-only, RFC 5480 / ADR 0010).
+func TestHelmChartWebhookLegacyECDSAOverride(t *testing.T) {
+	rendered := renderHelmChart(t,
+		"--set", "karinokagi.tls.webhook.algorithm=ECDSA",
+		"--set", "karinokagi.tls.webhook.size=521",
+	)
+
+	certsByName := map[string]*unstructured.Unstructured{}
+	var webhook *admissionregistrationv1.MutatingWebhookConfiguration
+
+	dec := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(rendered), 4096)
+	for {
+		var raw runtime.RawExtension
+		if err := dec.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatalf("decode rendered Helm YAML: %v", err)
+		}
+		if len(bytes.TrimSpace(raw.Raw)) == 0 {
+			continue
+		}
+		var meta metav1.TypeMeta
+		if err := k8syaml.Unmarshal(raw.Raw, &meta); err != nil {
+			t.Fatalf("unmarshal TypeMeta: %v", err)
+		}
+		switch meta.Kind {
+		case "Certificate":
+			var obj unstructured.Unstructured
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal Certificate: %v", err)
+			}
+			certsByName[obj.GetName()] = &obj
+		case "MutatingWebhookConfiguration":
+			var obj admissionregistrationv1.MutatingWebhookConfiguration
+			if err := k8syaml.Unmarshal(raw.Raw, &obj); err != nil {
+				t.Fatalf("unmarshal MutatingWebhookConfiguration: %v", err)
+			}
+			webhook = &obj
+		}
+	}
+
+	// Helper to assert a Certificate's privateKey algorithm/size/rotation.
+	assertCert := func(name, wantAlg string, wantSize int64) {
+		t.Helper()
+		cert, ok := certsByName[name]
+		if !ok {
+			t.Fatalf("expected Certificate %s in rendered chart", name)
+		}
+		alg, _, _ := unstructured.NestedString(cert.Object, "spec", "privateKey", "algorithm")
+		size, _, _ := unstructured.NestedInt64(cert.Object, "spec", "privateKey", "size")
+		rotation, _, _ := unstructured.NestedString(cert.Object, "spec", "privateKey", "rotationPolicy")
+		if alg != wantAlg || size != wantSize {
+			t.Errorf("Certificate %s privateKey = %s/%d, want %s/%d", name, alg, size, wantAlg, wantSize)
+		}
+		if rotation != "Always" {
+			t.Errorf("Certificate %s rotationPolicy = %q, want Always", name, rotation)
+		}
+		if usages, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "usages"); slices.Contains(usages, "key encipherment") {
+			t.Errorf("Certificate %s must not request key encipherment: %v", name, usages)
+		}
+		if ips, found, _ := unstructured.NestedStringSlice(cert.Object, "spec", "ipAddresses"); found && len(ips) > 0 {
+			t.Errorf("Certificate %s must have zero IP SANs, got %v", name, ips)
+		}
+	}
+
+	// Webhook chain flips to ECDSA P-521; peer chain stays ML-DSA-87.
+	assertCert("karinokagi-webhook-root-ca", "ECDSA", 521)
+	assertCert("karinokagi-webhook-serving-cert", "ECDSA", 521)
+	assertCert("karinokagi-peer-root-ca", "MLDSA", 87)
+	assertCert("karinokagi-peer-serving-cert", "MLDSA", 87)
+
+	// The override must NOT flip the peer chain to ECDSA nor the webhook to MLDSA.
+	if peerRoot, ok := certsByName["karinokagi-peer-root-ca"]; ok {
+		if alg, _, _ := unstructured.NestedString(peerRoot.Object, "spec", "privateKey", "algorithm"); alg == "ECDSA" {
+			t.Error("peer root CA must NOT flip to ECDSA under the webhook-only override")
+		}
+	}
+
+	// inject-ca-from must keep pointing strictly at the isolated webhook root CA.
+	if webhook == nil {
+		t.Fatal("MutatingWebhookConfiguration not found in rendered chart")
+	}
+	if got := webhook.Annotations["cert-manager.io/inject-ca-from"]; got != "karinokagi/karinokagi-webhook-root-ca" {
+		t.Errorf("inject-ca-from = %q, want %q", got, "karinokagi/karinokagi-webhook-root-ca")
+	}
+}

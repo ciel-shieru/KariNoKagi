@@ -47,6 +47,58 @@ jobs:
       - name: Prepare and lint Helm chart
         run: mise run helm-lint
 
+      - name: Assert K8s<=1.37 webhook-only ECDSA/521 override (deterministic)
+        run: |
+          set -euo pipefail
+          # ADR 0013 legacy override: --set karinokagi.tls.webhook.algorithm=ECDSA
+          # --set karinokagi.tls.webhook.size=521 must flip ONLY the webhook chain
+          # (root CA + serving cert) to ECDSA P-521 while the peer chain stays
+          # ML-DSA-87 (peer verification is KariNoKagi code, not kube-apiserver, so
+          # it needs no legacy fallback). Mirrors the Go invariant in
+          # internal/admission/vap_cel_test.go TestHelmChartWebhookLegacyECDSAOverride.
+          mise exec -- helm template karinokagi deploy/helm --namespace karinokagi \
+            --set karinokagi.tls.webhook.algorithm=ECDSA \
+            --set karinokagi.tls.webhook.size=521 \
+            --show-only templates/cert-manager.yaml > /tmp/override-cert-manager.yaml
+          python3 - <<'PY'
+          import sys
+          want = {
+              "karinokagi-webhook-root-ca": ("ECDSA", 521),
+              "karinokagi-webhook-serving-cert": ("ECDSA", 521),
+              "karinokagi-peer-root-ca": ("MLDSA", 87),
+              "karinokagi-peer-serving-cert": ("MLDSA", 87),
+          }
+          cur = alg = size = None
+          seen = {}
+          def flush():
+              global cur, alg, size
+              if cur in want:
+                  seen[cur] = (alg, size)
+              cur = alg = size = None
+          for line in open("/tmp/override-cert-manager.yaml"):
+              s = line.strip()
+              if s.startswith("apiVersion:"):
+                  flush()
+              if s.startswith("name:") and cur is None:
+                  val = s.split(":", 1)[1].strip()
+                  if val in want:
+                      cur = val
+              if s.startswith("algorithm:") and cur:
+                  alg = s.split(":", 1)[1].strip()
+              if s.startswith("size:") and cur:
+                  size = int(s.split(":", 1)[1].strip())
+          flush()
+          ok = True
+          for name, (a, sz) in want.items():
+              got = seen.get(name)
+              if got != (a, sz):
+                  print(f"FAIL {name}: got {got}, want {(a, sz)}")
+                  ok = False
+              else:
+                  print(f"OK   {name}: {got}")
+          sys.exit(0 if ok else 1)
+          PY
+
       - name: Create 3-node kind cluster and load container images
         run: |
           set -euo pipefail
@@ -81,12 +133,21 @@ jobs:
       - name: Install cert-manager and wait for PKI readiness
         run: |
           set -euo pipefail
+          # ADR 0013: the default ML-DSA-87 PKI requires the cert-manager v1.22
+          # MLDSAPrivateKeys feature gate enabled on BOTH the controller (top-level
+          # featureGates) AND the webhook (webhook.featureGates) — the chart renders
+          # each as --feature-gates=MLDSAPrivateKeys=true. Without it, MLDSA
+          # Certificate privateKey specs are rejected and the split-PKI Certificates
+          # never become Ready (the KariNoKagi controller is fail-closed on missing
+          # cert material, so the HA Deployment would never start).
           mise exec -- helm upgrade --install cert-manager cert-manager \
             --repo https://charts.jetstack.io \
             --version "${CERT_MANAGER_CHART_VERSION}" \
             --namespace cert-manager \
             --create-namespace \
             --set crds.enabled=true \
+            --set featureGates=MLDSAPrivateKeys=true \
+            --set webhook.featureGates=MLDSAPrivateKeys=true \
             --timeout 5m
           mise exec -- kubectl rollout status -n cert-manager deployment/cert-manager --timeout=180s
           mise exec -- kubectl rollout status -n cert-manager deployment/cert-manager-webhook --timeout=180s
