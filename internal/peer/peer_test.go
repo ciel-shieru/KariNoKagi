@@ -3,8 +3,10 @@ package peer_test
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -76,10 +78,36 @@ func makeFakeJWT(t *testing.T, exp any) string {
 	return hdr + "." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
 }
 
+// testKeyAlgorithm selects the key algorithm minted by the ephemeral test PKI
+// helpers. testKeyMLDSA87 is the production CNSA 2.0 default for the :8444
+// peer PKI (ADR 0013); the ECDSA variants exercise the explicit
+// --peer-tls-require-mldsa87=false legacy override and negative rejection.
+type testKeyAlgorithm int
+
+const (
+	testKeyMLDSA87 testKeyAlgorithm = iota
+	testKeyECDSAP521
+	testKeyECDSAP256
+)
+
+func (a testKeyAlgorithm) String() string {
+	switch a {
+	case testKeyMLDSA87:
+		return "ML-DSA-87"
+	case testKeyECDSAP521:
+		return "ECDSA-P-521"
+	case testKeyECDSAP256:
+		return "ECDSA-P-256"
+	}
+	return "unknown"
+}
+
 type testPKI struct {
 	dir     string
+	caAlg   testKeyAlgorithm
+	leafAlg testKeyAlgorithm
 	caCert  *x509.Certificate
-	caKey   *ecdsa.PrivateKey
+	caKey   crypto.Signer
 	caPEM   []byte
 	serials int64
 }
@@ -89,22 +117,75 @@ func newTestPKI(t *testing.T) *testPKI {
 	return newTestPKIInDir(t, t.TempDir())
 }
 
+// newTestPKIInDir mints the production-default ML-DSA-87 2-tier PKI into dir.
 func newTestPKIInDir(t *testing.T, dir string) *testPKI {
 	t.Helper()
-	p := &testPKI{dir: dir, serials: 10}
+	return newTestPKIWithAlgorithms(t, dir, testKeyMLDSA87, testKeyMLDSA87)
+}
+
+// newTestPKIWithAlgorithms mints a 2-tier PKI with the requested CA and leaf
+// key algorithms into dir, using atomic tmp+rename writes that mirror
+// cert-manager Secret updates.
+func newTestPKIWithAlgorithms(t *testing.T, dir string, caAlg, leafAlg testKeyAlgorithm) *testPKI {
+	t.Helper()
+	p := &testPKI{dir: dir, caAlg: caAlg, leafAlg: leafAlg, serials: 10}
 	p.rotateCA(t, "karinokagi-test-ca-1")
-	// DNS-SAN-only leaf cert (zero IP SANs), matching deploy/base/cert-manager.yaml.
+	// DNS-SAN-only leaf cert (zero IP SANs), matching deploy/helm cert-manager output.
 	p.writeLeaf(t, "karinokagi-peer.karinokagi.svc")
 	return p
+}
+
+// generateTestSigner mints a private key for the requested algorithm.
+func generateTestSigner(t *testing.T, alg testKeyAlgorithm) crypto.Signer {
+	t.Helper()
+	switch alg {
+	case testKeyMLDSA87:
+		sk, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		if err != nil {
+			t.Fatalf("generate %s key: %v", alg, err)
+		}
+		return sk
+	case testKeyECDSAP521, testKeyECDSAP256:
+		curve := elliptic.P256()
+		if alg == testKeyECDSAP521 {
+			curve = elliptic.P521()
+		}
+		sk, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatalf("generate %s key: %v", alg, err)
+		}
+		return sk
+	}
+	t.Fatalf("unknown test key algorithm %d", int(alg))
+	return nil
+}
+
+// marshalTestKeyPEM encodes a test private key the way cert-manager mounts it:
+// ML-DSA keys as PKCS#8 "PRIVATE KEY", ECDSA keys as SEC1 "EC PRIVATE KEY".
+func marshalTestKeyPEM(t *testing.T, sk crypto.Signer) []byte {
+	t.Helper()
+	switch k := sk.(type) {
+	case *mldsa.PrivateKey:
+		der, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal PKCS#8 key: %v", err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	case *ecdsa.PrivateKey:
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal EC key: %v", err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	}
+	t.Fatalf("unsupported test key type %T", sk)
+	return nil
 }
 
 func (p *testPKI) rotateCA(t *testing.T, cn string) {
 	t.Helper()
 	p.serials++
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ca key: %v", err)
-	}
+	caKey := generateTestSigner(t, p.caAlg)
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(p.serials),
 		Subject:               pkix.Name{CommonName: cn},
@@ -114,7 +195,7 @@ func (p *testPKI) rotateCA(t *testing.T, cn string) {
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
 	if err != nil {
 		t.Fatalf("create ca cert: %v", err)
 	}
@@ -145,10 +226,7 @@ func (p *testPKI) writeLeaf(t *testing.T, dnsNames ...string) *big.Int {
 	t.Helper()
 	p.serials++
 	serial := big.NewInt(p.serials)
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate leaf key: %v", err)
-	}
+	leafKey := generateTestSigner(t, p.leafAlg)
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: dnsNames[0]},
@@ -159,16 +237,12 @@ func (p *testPKI) writeLeaf(t *testing.T, dnsNames ...string) *big.Int {
 		DNSNames:     dnsNames,
 		IPAddresses:  nil,
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, tmpl, p.caCert, &leafKey.PublicKey, p.caKey)
+	leafDER, err := x509.CreateCertificate(rand.Reader, tmpl, p.caCert, leafKey.Public(), p.caKey)
 	if err != nil {
 		t.Fatalf("create leaf cert: %v", err)
 	}
-	keyDER, err := x509.MarshalECPrivateKey(leafKey)
-	if err != nil {
-		t.Fatalf("marshal leaf key: %v", err)
-	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	keyPEM := marshalTestKeyPEM(t, leafKey)
 
 	certPath := filepath.Join(p.dir, "tls.crt")
 	keyPath := filepath.Join(p.dir, "tls.key")

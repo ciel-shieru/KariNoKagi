@@ -16,7 +16,7 @@ flowchart TD
         ADM["internal/admission (/mutate-pod)"]
         ID["internal/identity (TokenReview + /api/v1/attest)"]
         ATT["internal/attest (JCS + MemoryStore + PromptStore)"]
-        PEER["internal/peer (:8444 TLS 1.3 + EndpointSlice)"]
+        PEER["internal/peer (:8444 CNSA 2.0 TLS 1.3 + EndpointSlice)"]
         MCP["internal/mcpserver (/mcp + /api/v1/lifecycle/*)"]
         HUM["internal/review/human (/review/* + /decide)"]
     end
@@ -62,7 +62,7 @@ flowchart TD
 | `internal/config/` | Env-first (`caarlos0/env/v11`) + `pflag` loading, fail-closed `Validate()`, domain migration helpers, CIDR guardrails | `Config`, `DefaultConfig`, `Load`, `Validate`, `IsCIDRBlocked`, `EffectiveBlockedTargetNamespaces`, `AllDomainLabelKeys` |
 | `internal/admission/` | Layer 1/4 Pod mutator (`/mutate-pod`), strict JSON anti-smuggling, real K8s CEL VAP & Helm rendering tests | `PodMutator`, `NewHTTPHandler`, `decodeStrictJSONMap`, `validatePodSchemaKeys`, `pathsCollide` |
 | `internal/attest/` | RFC 8785 JCS canonicalizer (rejecting lone UTF-16 surrogates), 5-tool normalizer, single-use `MemoryStore` + `HashInspector`, RAM-only `PromptStore` | `NormalizeToolName`, `CanonicalizeAndHash`, `MemoryStore`, `HashInspector`, `PromptStore` |
-| `internal/peer/` | Headless `EndpointSlice` discovery (SSRF-filtered), TLS 1.3 `CertReloader`, bounded peer `TokenReview` cache, `:8444` HTTPS server/client | `EndpointSliceDiscoverer`, `CertReloader`, `TokenAuthenticator`, `Server`, `Client` |
+| `internal/peer/` | Headless `EndpointSlice` discovery (SSRF-filtered), CNSA 2.0 TLS 1.3 `CertReloader` (ML-DSA-87 default policy + explicit P-521-only relaxation), bounded peer `TokenReview` cache, `:8444` HTTPS server/client | `EndpointSliceDiscoverer`, `CertReloader`, `NewCertReloaderWithPolicy`, `cnsaPeerCurvePreferences`, `TokenAuthenticator`, `Server`, `Client` |
 | `internal/identity/` | Layer 2/3 caller verification (`TokenReview` + live Pod UID→`pod-id`), `POST /api/v1/attest`, 2-phase cross-replica `ResolveMCPCall` | `VerifiedCaller`, `Resolver`, `OutOfBandHookAttestor` |
 | `internal/policy/` | Deterministic L3/L4 policy renderers (`kubernetes`, `cilium`, `kube-network-policies`), `k8s:` scoping, `hardenedNamespaceSelector`, 64-bit `PolicyName` | `Backend`, `NewBackend`, `PolicyName`, `ValidateLabelSelector`, `hardenedNamespaceSelector` |
 | `internal/validation/` | 5-stage deterministic pre-review validation pipeline (Capability, Syntax, Blocklists, Live Target Pods, Render + `DryRunAll`) | `Validator`, `Validate`, `ParseDuration`, `ErrFQDNNotSupportedMessage` |
@@ -72,7 +72,7 @@ flowchart TD
 | `internal/mcpserver/` | Stateless Streamable-HTTP `/mcp` (5 tools + dynamic `MAX_GRANT_TTL` schema), strict JSON decode, `/api/v1/lifecycle/*`, informer-backed `ClientNARWatcher` | `Server`, `NewServer`, `RegisterRoutes`, `ClientNARWatcher`, `decodeStrictJSONObject` |
 | `internal/controller/` | Leader-elected `NARReconciler`, shared `LifecycleManager` revocation, periodic `Sweeper` (timeouts, expiry, GC, legacy-domain orphan sweep) | `NARReconciler`, `LifecycleManager`, `Sweeper`, `deleteChildPolicyOnce` |
 | `cmd/karinokagi/` | Active-Active HA `controller-runtime` `Manager` wiring, SIGTERM-safe SSE `:8080` shutdown, `:8082` `/readyz` (`httpReadyChecker` gating `:8080`), independent observer timeouts | `NewScheme`, `BuildManagerOptions`, `BuildHTTPMux`, `NewHTTPServer`, `WireManager`, `newDecisionObserver` |
-| `deploy/helm/` | OCI Helm chart on `bjw-s-labs/common` `5.5.2`, CRD, 2-tier ECDSA P-256 PKI, webhook, VAP, least-privilege RBAC, offline schema composition | `Chart.yaml`, `values.yaml`, `values.karinokagi.schema.json`, `scripts/build-schema.sh`, `templates/*.yaml` |
+| `deploy/helm/` | OCI Helm chart on `bjw-s-labs/common` `5.5.2`, CRD, two isolated 2-tier ML-DSA-87 PKIs (webhook + peer chains, ADR 0013), webhook, VAP, least-privilege RBAC, offline schema composition | `Chart.yaml`, `values.yaml`, `values.karinokagi.schema.json`, `scripts/build-schema.sh`, `templates/*.yaml` |
 | `deploy/hooks/` | Shared fail-closed `karinokagi-hook.sh` + 6 harness integrations (Claude Code, Qwen Code, Codex, DeepSeek, Hermes, OpenCode) + 12-suite tests | `karinokagi-hook.sh`, `opencode-plugin.ts`, `hermes_plugin.py`, `test_hooks.sh` |
 | `test/e2e/` | `//go:build e2e` 2-replica Active-Active harness + live `kind` Kubernetes cluster suite | `TestE2E_*`, `TestKindClusterE2E` |
 
@@ -85,10 +85,25 @@ Wired in [`cmd/karinokagi/app.go`](../../cmd/karinokagi/app.go) (`WireManager`):
 | Plane | `NeedLeaderElection()` | Port / Trigger | Components | Why This Plane |
 | :--- | :--- | :--- | :--- | :--- |
 | **Active-Active** (every replica) | `false` (`nonLeaderRunnable` / webhook) | `:8080` HTTP (no global `WriteTimeout`; cancellable `BaseContext`) | `/mcp` (`mcpserver.Server`), `POST /api/v1/attest` (`identity.OutOfBandHookAttestor`), `POST /api/v1/lifecycle/{turn-end,session-end}` (`mcpserver.Server`), `GET /review/{ns}/{narName}` & `POST /api/v1/reviews/{ns}/{narName}/decide` (`human.Coordinator`) | Zero-downtime serving behind `ClusterIP` Service; stateless `/mcp` handles calls on any replica without sticky sessions. |
-| **Active-Active** (every replica) | `false` (`mgr.GetWebhookServer()`) | `:8443` HTTPS (TLS 1.3 min, `cert-manager` leaf) | `POST /mutate-pod` (`admission.PodMutator` via `admission.NewHTTPHandler`) | Pod admission uses `failurePolicy: Fail`; every replica must serve admission requests during rolling updates. |
-| **Active-Active** (every replica) | `false` (`nonLeaderRunnable`) | `:8444` HTTPS (TLS 1.3 min, DNS-SAN-only, `CertReloader`) | `peer.Server` (`POST /internal/v1/peer/inspect-hash`, `POST /internal/v1/peer/pop-attestation`, `GET`/`DELETE /internal/v1/peer/prompt/{narUID}`) | Allows Replica B to inspect/pop an attestation staged on Replica A or fetch/wipe a `PendingReview` prompt from RAM. |
+| **Active-Active** (every replica) | `false` (`mgr.GetWebhookServer()`) | `:8443` HTTPS (TLS 1.3 min, isolated **webhook** 2-tier `cert-manager` chain — `<fullname>-webhook-tls`, ML-DSA-87 default / ECDSA P-521 legacy override) | `POST /mutate-pod` (`admission.PodMutator` via `admission.NewHTTPHandler`) | Pod admission uses `failurePolicy: Fail`; every replica must serve admission requests during rolling updates. The `MutatingWebhookConfiguration` `cert-manager.io/inject-ca-from` points strictly at `<fullname>-webhook-root-ca`. |
+| **Active-Active** (every replica) | `false` (`nonLeaderRunnable`) | `:8444` HTTPS (CNSA 2.0: TLS 1.3 min, `CurvePreferences: [MLKEM1024, SecP384r1MLKEM1024]`, DNS-SAN-only, isolated **peer** 2-tier `cert-manager` chain — `<fullname>-peer-tls`, ML-DSA-87 default enforced in code via `VerifyConnection`) | `peer.Server` (`POST /internal/v1/peer/inspect-hash`, `POST /internal/v1/peer/pop-attestation`, `GET`/`DELETE /internal/v1/peer/prompt/{narUID}`) | Allows Replica B to inspect/pop an attestation staged on Replica A or fetch/wipe a `PendingReview` prompt from RAM. Peer cert/key + peer CA bundle mount fail closed if missing. |
 | **Active-Active** (every replica) | `false` (`nonLeaderRunnable` / cache informer) | In-process timers & K8s watch | `attest.MemoryStore.StartJanitor`, `attest.PromptStore.StartJanitor`, `attachNARWatcherInformer` → `ClientNARWatcher.Notify`, `:8081` metrics, `:8082` `/healthz` & `/readyz` (`httpReadyChecker` + webhook `StartedChecker`) | Each replica bounds its own RAM and immediately wakes waiting `/mcp` SSE streams when any replica or the leader updates a NAR. |
 | **Leader-Elected** (single elected leader) | `true` (`coordination.k8s.io/v1` `Lease`) | K8s watch & periodic ticker | `controller.NARReconciler` (NAR + Pod + child policy watches), `controller.Sweeper` (startup + periodic sweep), `notifier.Dispatcher.RunConsumers` (Discord Gateway WS, Telegram `getUpdates`, Matrix `/sync`) | Prevents duplicate policy apply/delete races, duplicate outbound chat alerts, and duplicate Discord/Telegram/Matrix bot connections. |
+
+
+### 2.1 TLS & PKI Topology (ADR 0013 — Post-Quantum Split PKI)
+
+The `:8443` webhook path and the `:8444` peer mesh no longer share one leaf certificate. `deploy/helm/templates/cert-manager.yaml` renders **two completely isolated 2-tier cert-manager chains**, each defaulting to **ML-DSA-87** (`algorithm: MLDSA`, `size: 87`, `privateKey.rotationPolicy: Always`, no `key encipherment` usage, no `signatureAlgorithm`/`encoding` for MLDSA):
+
+| Chain | Path | Objects (`<fullname>` = release fullname, usually `karinokagi`) | Mounted at |
+| :--- | :--- | :--- | :--- |
+| **Webhook** | `:8443 /mutate-pod` (called by `kube-apiserver`) | `selfsigned-bootstrap` → `<fullname>-webhook-root-ca` (`isCA: true`) → `<fullname>-webhook-ca-issuer` → `<fullname>-webhook-serving-cert` → Secret `<fullname>-webhook-tls` (+ CA Secret `<fullname>-webhook-ca-secret`) | `/var/run/karinokagi/tls/webhook` (`WEBHOOK_CERT_DIR`) |
+| **Peer** | `:8444` RAM mesh (replica ↔ replica) | `selfsigned-bootstrap` → `<fullname>-peer-root-ca` (`isCA: true`) → `<fullname>-peer-ca-issuer` → `<fullname>-peer-serving-cert` (headless Service DNS SANs, `server auth` + `client auth`) → Secret `<fullname>-peer-tls` (+ CA Secret `<fullname>-peer-ca-secret`; its `ca.crt` is the peer CA bundle) | `/var/run/karinokagi/tls/peer` (`PEER_CERT_DIR`) |
+
+- The `MutatingWebhookConfiguration` annotation `cert-manager.io/inject-ca-from` references **only** `<ns>/<fullname>-webhook-root-ca` — never the peer CA (asserted by `TestHelmChartRenderingAndSecurityInvariants`).
+- **`:8444` enforces CNSA 2.0 in code** (`internal/peer/tls.go`, no global `GODEBUG`): `MinVersion: tls.VersionTLS13`, `CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.SecP384r1MLKEM1024}` (ML-KEM-1024, then the ML-KEM-1024/P-384 hybrid), and a `VerifyConnection` policy that requires a pure **ML-DSA-87** verified peer chain while preserving DNS-SAN verification. `--peer-tls-require-mldsa87=false` (`PEER_TLS_REQUIRE_MLDASA87=false`) is the explicit, documented relaxation to **ECDSA P-521 only** for cert-manager < v1.22 / K8s ≤ 1.37 legacy deployments — anything else still fails closed.
+- **Algorithm-driven rendering:** `karinokagi.tls.webhook.{algorithm,size}` and `karinokagi.tls.peer.{algorithm,size}` (`values.yaml` + `values.karinokagi.schema.json`, enums `MLDSA|ECDSA` × `{44,65,87,224,256,384,521}`) independently drive each chain. The K8s ≤ 1.37 override flips ONLY the webhook chain (`algorithm: ECDSA, size: 521`); the peer chain stays ML-DSA-87 because peer verification is KariNoKagi code, not `kube-apiserver`.
+- **Baseline:** ML-DSA-87 defaults require Kubernetes 1.38+, Go 1.27.5+, and cert-manager v1.22+ with `MLDSAPrivateKeys=true` on BOTH the controller (`featureGates`) and webhook (`webhook.featureGates`). Without the gate the split-PKI `Certificate`s never become Ready and the fail-closed controller never starts. See [`PLAN-PQC-PKI-MIGRATION.md`](./PLAN-PQC-PKI-MIGRATION.md) and the root `README.md` "Post-Quantum TLS Baseline" section for overrides and the P-256 → split-PKI upgrade path.
 
 ---
 
@@ -173,7 +188,7 @@ sequenceDiagram
     RepB->>RepB: ResolveMCPCall (verbatim req.Params.Arguments -> JCS hash)
     alt With _attestation_id
         RepB->>RepB: Local MemoryStore.PopByID
-        RepB->>RepA: On miss: POST /internal/v1/peer/pop-attestation (DNS-SAN TLS 1.3 + peer JWT)
+        RepB->>RepA: On miss: POST /internal/v1/peer/pop-attestation (DNS-SAN-only ML-DSA-87 TLS 1.3 + peer JWT)
     else Hash-only (e.g. DeepSeek)
         RepB->>RepB: Phase 1: Local InspectByInputHash (non-destructive)
         RepB->>RepA: Phase 1: POST /internal/v1/peer/inspect-hash on ALL peers

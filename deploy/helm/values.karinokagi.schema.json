@@ -332,9 +332,6 @@
               "type": "string",
               "minLength": 1
             },
-            "tlsSecretName": {
-              "type": "string"
-            },
             "caDuration": {
               "type": "string",
               "pattern": "^([0-9]+(m|h))+$"
@@ -350,6 +347,51 @@
             "certRenewBefore": {
               "type": "string",
               "pattern": "^([0-9]+(m|h))+$"
+            }
+          }
+        },
+        "tls": {
+          "type": "object",
+          "description": "Isolated webhook and peer 2-tier cert-manager PKI chains (ADR 0013). Each chain defaults to ML-DSA-87 on a Kubernetes 1.38+ / cert-manager v1.22+ baseline; the webhook chain may be overridden to ECDSA P-521 for Kubernetes 1.37 and below.",
+          "additionalProperties": false,
+          "properties": {
+            "webhook": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "type": "string",
+                  "enum": ["MLDSA", "ECDSA"]
+                },
+                "size": {
+                  "type": "integer",
+                  "description": "Key size: ML-DSA-44/65/87 (default 87) or ECDSA P-224/256/384/521 when algorithm is ECDSA.",
+                  "enum": [44, 65, 87, 224, 256, 384, 521]
+                },
+                "secretName": {
+                  "type": "string",
+                  "description": "Bring-your-own webhook serving TLS Secret name; empty renders the generated <fullname>-webhook-tls."
+                }
+              }
+            },
+            "peer": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "type": "string",
+                  "enum": ["MLDSA", "ECDSA"]
+                },
+                "size": {
+                  "type": "integer",
+                  "description": "Key size: ML-DSA-44/65/87 (default 87) or ECDSA P-224/256/384/521 when algorithm is ECDSA.",
+                  "enum": [44, 65, 87, 224, 256, 384, 521]
+                },
+                "secretName": {
+                  "type": "string",
+                  "description": "Bring-your-own peer serving TLS Secret name; empty renders the generated <fullname>-peer-tls."
+                }
+              }
             }
           }
         },

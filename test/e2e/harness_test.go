@@ -5,9 +5,11 @@ package e2e_test
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -125,21 +127,52 @@ func (b *syncLogBuffer) String() string {
 	return b.buf.String()
 }
 
-// e2ePKI generates a real 2-tier ECDSA P-256 CA + DNS-SAN-only leaf serving
-// certificate matching deploy/helm/templates/cert-manager.yaml (zero IP SANs).
+// e2eKeyAlgorithm selects the key algorithm minted by the in-process ephemeral
+// PKI. e2eKeyMLDSA87 is the production CNSA 2.0 default for the :8444 peer PKI
+// and the :8443 webhook serving cert (ADR 0013); the ECDSA variants exercise
+// the K8s<=1.37 legacy webhook override and the negative :8444 rejection paths.
+type e2eKeyAlgorithm int
+
+const (
+	e2eKeyMLDSA87 e2eKeyAlgorithm = iota
+	e2eKeyECDSAP521
+	e2eKeyECDSAP256
+)
+
+func (a e2eKeyAlgorithm) String() string {
+	switch a {
+	case e2eKeyMLDSA87:
+		return "ML-DSA-87"
+	case e2eKeyECDSAP521:
+		return "ECDSA-P-521"
+	case e2eKeyECDSAP256:
+		return "ECDSA-P-256"
+	}
+	return "unknown"
+}
+
+// e2ePKI is a real 2-tier ephemeral PKI (self-signed CA + DNS-SAN-only leaf
+// serving certificate) matching deploy/helm/templates/cert-manager.yaml (zero
+// IP SANs). The default mints ML-DSA-87 for both CA and leaf (ADR 0013).
 type e2ePKI struct {
 	dir    string
 	caPool *x509.CertPool
 }
 
+// newE2EPKI mints the production-default ML-DSA-87 2-tier PKI.
 func newE2EPKI(t *testing.T) *e2ePKI {
+	t.Helper()
+	return newE2EPKIWithAlgorithms(t, e2eKeyMLDSA87, e2eKeyMLDSA87)
+}
+
+// newE2EPKIWithAlgorithms mints a 2-tier PKI with the requested CA and leaf key
+// algorithms into a fresh temp dir, using atomic tmp+rename writes that mirror
+// cert-manager Secret projection so the peer CertReloader reload contract holds.
+func newE2EPKIWithAlgorithms(t *testing.T, caAlg, leafAlg e2eKeyAlgorithm) *e2ePKI {
 	t.Helper()
 	dir := t.TempDir()
 
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ECDSA P-256 CA key: %v", err)
-	}
+	caKey := generateE2ESigner(t, caAlg)
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "karinokagi-ca"},
@@ -149,30 +182,28 @@ func newE2EPKI(t *testing.T) *e2ePKI {
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
 	if err != nil {
-		t.Fatalf("create CA certificate: %v", err)
+		t.Fatalf("create %s CA certificate: %v", caAlg, err)
 	}
 	caCert, err := x509.ParseCertificate(caDER)
 	if err != nil {
 		t.Fatalf("parse CA certificate: %v", err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), caPEM, 0o600); err != nil {
-		t.Fatalf("write ca.crt: %v", err)
-	}
+	writeE2EFileAtomic(t, filepath.Join(dir, "ca.crt"), caPEM)
 
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ECDSA P-256 leaf key: %v", err)
-	}
+	leafKey := generateE2ESigner(t, leafAlg)
 	leafTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "karinokagi.karinokagi.svc"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		// server auth + client auth mirrors the peer chain usages in
+		// deploy/helm/templates/cert-manager.yaml (peer leaf serves :8444 and is
+		// also a valid client credential should mTLS ever be enabled).
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		// Strictly DNS SANs matching deploy/helm/templates/cert-manager.yaml (no IP SANs).
 		DNSNames: []string{
 			"karinokagi.karinokagi.svc",
@@ -184,28 +215,82 @@ func newE2EPKI(t *testing.T) *e2ePKI {
 		},
 		IPAddresses: nil,
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafKey.Public(), caKey)
 	if err != nil {
-		t.Fatalf("create leaf certificate: %v", err)
-	}
-	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
-	if err != nil {
-		t.Fatalf("marshal leaf key: %v", err)
+		t.Fatalf("create %s leaf certificate: %v", leafAlg, err)
 	}
 	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
-	leafKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
-	if err := os.WriteFile(filepath.Join(dir, "tls.crt"), leafPEM, 0o600); err != nil {
-		t.Fatalf("write tls.crt: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "tls.key"), leafKeyPEM, 0o600); err != nil {
-		t.Fatalf("write tls.key: %v", err)
-	}
+	leafKeyPEM := marshalE2EKeyPEM(t, leafKey)
+	writeE2EFileAtomic(t, filepath.Join(dir, "tls.crt"), leafPEM)
+	writeE2EFileAtomic(t, filepath.Join(dir, "tls.key"), leafKeyPEM)
 
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
 		t.Fatal("failed to add generated CA PEM to pool")
 	}
 	return &e2ePKI{dir: dir, caPool: pool}
+}
+
+// generateE2ESigner mints a private key for the requested algorithm.
+func generateE2ESigner(t *testing.T, alg e2eKeyAlgorithm) crypto.Signer {
+	t.Helper()
+	switch alg {
+	case e2eKeyMLDSA87:
+		sk, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		if err != nil {
+			t.Fatalf("generate %s key: %v", alg, err)
+		}
+		return sk
+	case e2eKeyECDSAP521, e2eKeyECDSAP256:
+		curve := elliptic.P256()
+		if alg == e2eKeyECDSAP521 {
+			curve = elliptic.P521()
+		}
+		sk, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatalf("generate %s key: %v", alg, err)
+		}
+		return sk
+	}
+	t.Fatalf("unknown e2e key algorithm %d", int(alg))
+	return nil
+}
+
+// marshalE2EKeyPEM encodes a private key the way cert-manager mounts it:
+// ML-DSA keys as PKCS#8 "PRIVATE KEY", ECDSA keys as SEC1 "EC PRIVATE KEY".
+// tls.LoadX509KeyPair parses both forms.
+func marshalE2EKeyPEM(t *testing.T, sk crypto.Signer) []byte {
+	t.Helper()
+	switch k := sk.(type) {
+	case *mldsa.PrivateKey:
+		der, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal PKCS#8 key: %v", err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	case *ecdsa.PrivateKey:
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal EC key: %v", err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	}
+	t.Fatalf("unsupported e2e key type %T", sk)
+	return nil
+}
+
+// writeE2EFileAtomic writes data to path via a tmp file + rename, mirroring
+// cert-manager's atomic Secret projection so a CertReloader inode/mtime reload
+// always observes a complete file.
+func writeE2EFileAtomic(t *testing.T, path string, data []byte) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatalf("write %s: %v", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("rename to %s: %v", path, err)
+	}
 }
 
 // staticPeerDiscoverer points a replica's peer.Client to its sibling replica's
@@ -1194,6 +1279,14 @@ type e2eClusterOptions struct {
 	configureCfg func(*config.Config)
 	notifierOpts []notifier.Option
 	initialObjs  []client.Object
+	// newPKI overrides the ephemeral 2-tier PKI minted for the cluster (default
+	// newE2EPKI = ML-DSA-87). Used to exercise the :8444 negative rejection path
+	// (non-ML-DSA-87 material) and the webhook legacy ECDSA override.
+	newPKI func(*testing.T) *e2ePKI
+	// peerRequireMLDSA87 overrides the :8444 peer certificate algorithm policy
+	// (nil = default true, the CNSA 2.0 fail-closed baseline). false selects the
+	// documented --peer-tls-require-mldsa87=false ECDSA P-521-only legacy mode.
+	peerRequireMLDSA87 *bool
 }
 
 func newE2ECluster(t *testing.T, opts e2eClusterOptions) *e2eCluster {
@@ -1203,7 +1296,11 @@ func newE2ECluster(t *testing.T, opts e2eClusterOptions) *e2eCluster {
 	clock := newE2EClock()
 	logBuf := &syncLogBuffer{}
 	logger := logging.NewLogger(logBuf, slog.LevelDebug)
-	pki := newE2EPKI(t)
+	newPKI := opts.newPKI
+	if newPKI == nil {
+		newPKI = newE2EPKI
+	}
+	pki := newPKI(t)
 
 	peerTokenFile := filepath.Join(t.TempDir(), "peer-token")
 	if err := os.WriteFile(peerTokenFile, []byte(e2ePeerToken), 0o600); err != nil {
@@ -1310,7 +1407,13 @@ func newE2ECluster(t *testing.T, opts e2eClusterOptions) *e2eCluster {
 		attestStore.StartJanitor(ctx, 200*time.Millisecond)
 		promptStore.StartJanitor(ctx, 200*time.Millisecond)
 
-		reloader, err := peer.NewCertReloader(cfg.PeerCertDir, logger)
+		var reloader *peer.CertReloader
+		var err error
+		if opts.peerRequireMLDSA87 != nil {
+			reloader, err = peer.NewCertReloaderWithPolicy(cfg.PeerCertDir, *opts.peerRequireMLDSA87, logger)
+		} else {
+			reloader, err = peer.NewCertReloader(cfg.PeerCertDir, logger)
+		}
 		if err != nil {
 			t.Fatalf("%s NewCertReloader: %v", name, err)
 		}
@@ -1409,8 +1512,22 @@ func newE2ECluster(t *testing.T, opts e2eClusterOptions) *e2eCluster {
 		}
 		webhookMux := http.NewServeMux()
 		webhookMux.Handle("/mutate-pod", admission.NewHTTPHandler(mutator, logger))
+		// The :8443 webhook serves its OWN isolated serving certificate (ADR 0013
+		// split PKI) with TLS 1.3 minimum and NO key-algorithm restriction, mirroring
+		// cmd/karinokagi buildWebhookServer so kube-apiserver negotiates cleanly on
+		// both K8s 1.38 (ML-DSA-87) and K8s<=1.37 (ECDSA P-521 legacy override).
+		webhookPair, wlErr := tls.LoadX509KeyPair(
+			filepath.Join(cfg.WebhookCertDir, "tls.crt"),
+			filepath.Join(cfg.WebhookCertDir, "tls.key"),
+		)
+		if wlErr != nil {
+			t.Fatalf("%s load webhook TLS keypair: %v", name, wlErr)
+		}
 		webhookSrv := httptest.NewUnstartedServer(webhookMux)
-		webhookSrv.TLS = peerTLS.Clone()
+		webhookSrv.TLS = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{webhookPair},
+		}
 		webhookSrv.StartTLS()
 
 		appMux := http.NewServeMux()
@@ -1776,7 +1893,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func(
 }
 
 // invokeMutatePodHTTPS sends a real AdmissionReview POST /mutate-pod over TLS 1.3
-// verified against the 2-tier ECDSA CA and applies the returned RFC 6902 JSONPatch.
+// verified against the 2-tier ML-DSA-87 CA (or the parameterized ECDSA legacy CA) and applies the returned RFC 6902 JSONPatch.
 func (c *e2eCluster) invokeMutatePodHTTPS(rep *e2eReplica, pod *corev1.Pod) *corev1.Pod {
 	c.t.Helper()
 	rawPod, err := json.Marshal(pod)

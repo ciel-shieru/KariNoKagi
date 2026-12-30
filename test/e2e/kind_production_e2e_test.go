@@ -6,9 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -294,8 +293,10 @@ type jsonRPCMCPResponse struct {
 }
 
 // TestKindProductionClusterE2E proves KariNoKagi end-to-end on a production-faithful
-// multi-node kind Kubernetes cluster with Cilium eBPF CNI, cert-manager 2-tier ECDSA PKI,
-// Helm deployment, PSA restricted enforcement, 2-replica HA peer RAM mesh on :8444,
+// multi-node kind Kubernetes cluster (K8s 1.38+) with Cilium eBPF CNI, the isolated
+// split-PKI cert-manager 2-tier ML-DSA-87 webhook (:8443) + peer (:8444) chains
+// (ADR 0013, cert-manager v1.22+ MLDSAPrivateKeys), Helm deployment, PSA restricted
+// enforcement, 2-replica HA peer RAM mesh on :8444,
 // live MutatingAdmissionWebhook + ValidatingAdmissionPolicy enforcement, real in-pod
 // projected ServiceAccount token attestation, human approval unlocking real L3/L4
 // network packets, zero secret/user_prompt leakage in CRs & controller logs, revocation
@@ -488,11 +489,23 @@ controllers:
 		"--timeout", "5m",
 	)
 
-	// Wait for 2-tier cert-manager ECDSA P-256 PKI Certificates and validate leaf SANs.
+	// Wait for the isolated split-PKI cert-manager Certificates (ADR 0013): the
+	// webhook chain (:8443) and the peer chain (:8444), each a selfsigned ->
+	// root CA -> CA Issuer -> serving Certificate 2-tier chain defaulting to
+	// ML-DSA-87. The KariNoKagi controller is fail-closed on missing cert
+	// material (non-optional webhook-tls/peer-tls Secret mounts), so the HA
+	// Deployment cannot start until all four Certificates are Ready.
 	runKubectl(t, kubectlBin, kubeconfigPath, "wait", "--for=condition=Ready",
-		"certificate/karinokagi-ca", "certificate/karinokagi-serving-cert",
-		"-n", prodControllerNS, "--timeout=120s")
-	verifyCertManagerPKISecret(t, ctx, k8sClient, prodControllerNS, "karinokagi-tls")
+		"certificate/karinokagi-webhook-root-ca",
+		"certificate/karinokagi-webhook-serving-cert",
+		"certificate/karinokagi-peer-root-ca",
+		"certificate/karinokagi-peer-serving-cert",
+		"-n", prodControllerNS, "--timeout=180s")
+	// Validate both serving TLS Secrets carry ML-DSA-87, DNS-SAN-only leaves.
+	verifyCertManagerPKISecret(t, ctx, k8sClient, prodControllerNS, "karinokagi-webhook-tls",
+		fmt.Sprintf("karinokagi.%s.svc", prodControllerNS))
+	verifyCertManagerPKISecret(t, ctx, k8sClient, prodControllerNS, "karinokagi-peer-tls",
+		fmt.Sprintf("karinokagi-peer.%s.svc", prodControllerNS))
 
 	// Wait for HA 2-replica Deployment rollout and verify anti-affinity across 2 distinct worker nodes.
 	runKubectl(t, kubectlBin, kubeconfigPath, "rollout", "status",
@@ -1177,7 +1190,10 @@ func waitForPodReady(t *testing.T, kubectlBin, kubeconfig, namespace, name strin
 	)
 }
 
-func verifyCertManagerPKISecret(t *testing.T, ctx context.Context, c client.Client, namespace, secretName string) {
+// verifyCertManagerPKISecret asserts an isolated split-PKI serving TLS Secret
+// (ADR 0013) exists with tls.crt/tls.key/ca.crt and a DNS-SAN-only ML-DSA-87
+// leaf certificate whose DNSNames include wantDNS.
+func verifyCertManagerPKISecret(t *testing.T, ctx context.Context, c client.Client, namespace, secretName, wantDNS string) {
 	t.Helper()
 	var sec corev1.Secret
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: secretName}, &sec); err != nil {
@@ -1196,14 +1212,13 @@ func verifyCertManagerPKISecret(t *testing.T, ctx context.Context, c client.Clie
 	if err != nil {
 		t.Fatalf("parse leaf x509 certificate: %v", err)
 	}
-	pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
-	if !ok || pub.Curve != elliptic.P256() {
-		t.Fatalf("expected ECDSA P-256 leaf cert, got %T", leaf.PublicKey)
+	pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
+	if !ok || pub.Parameters() != mldsa.MLDSA87() {
+		t.Fatalf("expected ML-DSA-87 leaf cert in %s/%s, got %T", namespace, secretName, leaf.PublicKey)
 	}
 	if len(leaf.IPAddresses) != 0 {
 		t.Fatalf("expected DNS-SAN-only leaf cert (zero IP SANs), got IPAddresses=%v", leaf.IPAddresses)
 	}
-	wantDNS := fmt.Sprintf("karinokagi-peer.%s.svc", namespace)
 	if !slices.Contains(leaf.DNSNames, wantDNS) {
 		t.Fatalf("expected leaf DNSNames to include %q, got %v", wantDNS, leaf.DNSNames)
 	}

@@ -11,7 +11,7 @@
 ├── AGENTS.md                       # You are here — non-negotiable rules, traps & doc index
 ├── README.md                       # User-facing overview, Helm OCI + cosign install guide
 ├── mise.toml                       # SOLE dev/CI/E2E toolchain manager & task runner
-├── go.mod / go.sum                 # Go 1.27.0 module (15 packages, 14 direct requires)
+├── go.mod / go.sum                 # Go 1.27.5 module (15 packages, 14 direct requires)
 ├── Dockerfile                      # Multi-arch digest-pinned distroless rootless (65532:65532)
 ├── api/v1alpha1/                   # NetworkAccessRequest (NAR) CRD Go types & DeepCopy
 ├── cmd/karinokagi/                 # Active-Active HA manager wiring, :8080/:8443/:8444 servers
@@ -42,7 +42,7 @@
 │   └── hooks/                      # Shared karinokagi-hook.sh + 6 harness configs + 12-suite test_hooks.sh
 ├── test/e2e/                       # //go:build e2e: 2-replica Active-Active harness + kind cluster E2E
 ├── .github/workflows/              # SHA-pinned ci.yaml & release.yaml (binaries, OCI image, OCI chart + cosign)
-└── .agents/docs/                   # Deep agent docs, PLAN*.md, REVIEWER-*.md, and ADRs (0001–0012)
+└── .agents/docs/                   # Deep agent docs, PLAN*.md, REVIEWER-*.md, and ADRs (0001–0013)
 ```
 
 ---
@@ -54,7 +54,7 @@
    - Verified `user_prompt` exists **only in RAM** (`attest.MemoryStore`, `attest.PromptStore`, in-flight `llm.ReviewInput`, and `GET /review/{ns}/{name}` HTML rendering). It MUST NEVER be stored in `NetworkAccessRequest` CRs, Kubernetes `Secret`s, ConfigMaps, disk (except local 0600 temp files in the agent pod shredded on turn/session end), external chat/webhook alerts, or logs.
    - Wrap all credentials in closure-backed `logging.Secret` (`internal/logging/logging.go`). Implement value-receiver `LogValue()`, `String()`, and `GoString()` redaction on any struct carrying prompts or tokens (`VerifiedCaller`, `AttestRequest`, `attest.Record`, `peer.PromptResponse`).
    - Return **static error strings** from LLM output parsing (`parseStrictDecision`) and scrub `*url.Error` / callback tokens (`sanitizeNotifyError`) so untrusted input or secrets never reflect into `slog`.
-3. **Go 1.27 Idiomatic, DRY, Idempotent Code:** Target `go 1.27.0` (`mise` `1.27.5`). Prefer stdlib (`log/slog`, `net/netip`, `http.ServeMux` method/path patterns, `slices`, `maps`, `math/rand/v2`, `html/template`, `crypto/subtle`). Never introduce unapproved dependencies; keep `go mod verify` and `go mod tidy -diff` spotless.
+3. **Go 1.27 Idiomatic, DRY, Idempotent Code:** Target `go 1.27.5` (`mise` `1.27.5`). Prefer stdlib (`log/slog`, `net/netip`, `http.ServeMux` method/path patterns, `slices`, `maps`, `math/rand/v2`, `html/template`, `crypto/subtle`). Never introduce unapproved dependencies; keep `go mod verify` and `go mod tidy -diff` spotless.
 4. **`mise` (`mise.toml`) Is the SOLE Toolchain Manager:** Run every Go, Helm, lint, vulncheck, hook, and E2E command via `mise run <task>` or `mise exec -- <cmd>`. Never rely on ambient system binaries or bypass `CGO_ENABLED=1` on `-race` tests.
 5. **TDD-First & Full Verification Gates:** Write failing unit tests before or alongside every behavioral change. Before handing off or committing, ALL relevant gates MUST pass:
    - `mise run verify` and `mise exec -- go mod tidy -diff`
@@ -111,8 +111,9 @@
 | [`.agents/docs/ARCHITECTURE-AND-FLOWS.md`](./.agents/docs/ARCHITECTURE-AND-FLOWS.md) | Package dependency graph, Active-Active vs. Leader-Elected matrix, and 4 end-to-end Mermaid sequence flows (admission, hook attestation, MCP review/apply, lifecycle/revocation). **Open first when changing any runtime behavior or wiring.** |
 | [`.agents/docs/SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`](./.agents/docs/SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) | Trust boundaries, 8 threat actors, complete control→file→symbol→test defense-in-depth matrix, and `user_prompt`/secret lifecycle invariants. **Open before touching auth, admission, validation, policy, review, or logging.** |
 | [`.agents/docs/DEVELOPMENT-AND-TESTING-GUIDE.md`](./.agents/docs/DEVELOPMENT-AND-TESTING-GUIDE.md) | `mise` command cheat sheet, step-by-step extension recipes (config, backend, guardrail, MCP tool, notifier, Helm value/schema, hook), all 4 test tiers, and troubleshooting tips. **Open when adding features, editing Helm charts, or debugging tests.** |
-| [`.agents/docs/adr/README.md`](./.agents/docs/adr/README.md) | Index of all 12 Architecture Decision Records (`0001`–`0012`) explaining the **"why"** behind HA peer mesh, 4-layer admission, hook attestation, policy backends, dual review, reconciler lifecycle, Go 1.27/mise, stateless MCP, strict JSON, 2-tier ECDSA PKI, OCI Helm/offline schema, and layered testing. **Open before questioning or altering an architectural decision, and add a new ADR for any new decision.** |
+| [`.agents/docs/adr/README.md`](./.agents/docs/adr/README.md) | Index of all 13 Architecture Decision Records (`0001`–`0013`) explaining the **"why"** behind HA peer mesh, 4-layer admission, hook attestation, policy backends, dual review, reconciler lifecycle, Go 1.27/mise, stateless MCP, strict JSON, 2-tier ECDSA PKI, post-quantum split ML-DSA-87 PKI (ADR 0013), OCI Helm/offline schema, and layered testing. **Open before questioning or altering an architectural decision, and add a new ADR for any new decision.** |
 | [`.agents/docs/PLAN.md`](./.agents/docs/PLAN.md) | Original complete architecture & specification document (§§1–12) for KariNoKagi. **Open when checking original design rationale or spec details (note: Wave 4 replaced raw Kustomize manifests with `deploy/helm/`).** |
+| [`.agents/docs/PLAN-PQC-PKI-MIGRATION.md`](./.agents/docs/PLAN-PQC-PKI-MIGRATION.md) | Authoritative post-quantum PKI migration spec behind [ADR 0013](./.agents/docs/adr/0013-post-quantum-split-pki-mldsa87-baseline.md): two isolated 2-tier ML-DSA-87 PKIs (webhook `:8443` + peer `:8444`), Kubernetes 1.38+ / Go 1.27.5+ / cert-manager v1.22+ (`MLDSAPrivateKeys=true` on both components) baseline, K8s ≤ 1.37 webhook-only ECDSA P-521 override, cert-manager < v1.22 peer fallback (`PEER_TLS_REQUIRE_MLDASA87=false`), and the existing P-256 cluster upgrade path. **Open when changing `deploy/helm/templates/cert-manager.yaml`, `internal/peer/tls.go`, PQC TLS wiring, or the kind K8s 1.38 E2E workflow.** |
 | [`.agents/docs/PLAN-PROGRESS.md`](./.agents/docs/PLAN-PROGRESS.md) | Wave-by-wave (Waves 1–5) progress tracker, commit ledger, subsystem status, and verification gate results. **Update whenever a major wave or milestone lands.** |
 | [`.agents/docs/PLAN-COMMENTS.md`](./.agents/docs/PLAN-COMMENTS.md) | Chronological log of subtle bugs, security findings, and engineering lessons learned across Waves 1–5. **Open to avoid repeating solved pitfalls; append new non-obvious findings.** |
 | [`.agents/docs/REVIEWER-FOUNDATION.md`](./.agents/docs/REVIEWER-FOUNDATION.md) | Adversarial security audit criteria & findings for Wave 1 (`mise.toml`, `go.mod`, `internal/logging`, `internal/config`, `api/v1alpha1`, hooks, `Dockerfile`, CI/release). **Open when modifying foundation/logging/config/hooks/CI.** |

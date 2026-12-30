@@ -1,7 +1,7 @@
 {{- if .Values.karinokagi.webhook.enabled }}
 {{- $ns := .Release.Namespace -}}
 {{- $mainSvc := include "karinokagi.mainServiceName" . -}}
-{{- $servingCert := include "karinokagi.servingCertName" . -}}
+{{- $webhookRootCA := include "karinokagi.webhookRootCAName" . -}}
 {{- $domainPrefix := include "karinokagi.domainPrefix" . -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
@@ -12,7 +12,7 @@ metadata:
     app.kubernetes.io/component: webhook
   {{- if .Values.karinokagi.certManager.enabled }}
   annotations:
-    cert-manager.io/inject-ca-from: {{ printf "%s/%s" $ns $servingCert }}
+    cert-manager.io/inject-ca-from: {{ printf "%s/%s" $ns $webhookRootCA }}
   {{- end }}
 webhooks:
   - name: {{ printf "pod-mutator.%s" $domainPrefix }}

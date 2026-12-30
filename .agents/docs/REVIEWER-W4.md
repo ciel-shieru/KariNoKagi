@@ -78,3 +78,48 @@ This reviewer audits **deployment packaging, supply-chain attestation, user docu
 | `mise run test-hooks` | **PASS** | `shellcheck` 0 warnings + 12/12 hook tests PASS |
 | `mise run build` | **PASS** | Static `bin/karinokagi` built cleanly; `./bin/karinokagi --help` exit `0`; `git status -s` clean |
 | `mise run e2e` (`-tags=e2e -race -shuffle=on`) | **PASS** | All 5 active-active/hook/guardrail/Discord/LLM E2E suites PASS (`51.625s`); `TestKindClusterE2E` skips cleanly under nested-cgroup VM; `git status -s` clean |
+
+---
+
+## Section 3: PQC Split-PKI Chart/PKI Audit Criteria (ADR 0013 wave: `0c2f9d4`, `d7df8d4`, `7679eaf`, `8247dcd` + Step 4 docs)
+
+This section extends the Wave 4 charter to the post-quantum split-PKI migration. It is the criteria checklist an independent reviewer MUST walk for any future change to `deploy/helm/templates/cert-manager.yaml`, `values.yaml`, `values.karinokagi.schema.json`, `internal/peer/tls.go`, or the kind/E2E PQC wiring.
+
+### 3.1 Split-PKI isolation (webhook chain vs. peer chain)
+
+- The two 2-tier chains (`<fullname>-webhook-root-ca`/`-webhook-ca-issuer`/`-webhook-serving-cert` → `<fullname>-webhook-tls` and `<fullname>-peer-root-ca`/`-peer-ca-issuer`/`-peer-serving-cert` → `<fullname>-peer-tls`) share **no** CA, Issuer, Certificate, or Secret. A compromised webhook leaf MUST NOT be able to authenticate as an HA peer (and vice versa).
+- `MutatingWebhookConfiguration` `cert-manager.io/inject-ca-from` references **only** `<ns>/<fullname>-webhook-root-ca` — never the peer CA, never a shared/bootstrap CA.
+- The peer leaf carries headless-Service DNS SANs with `server auth` + `client auth`; the webhook leaf serves `:8443 /mutate-pod` only. Zero IP SANs (DNS-SAN-only principle from ADR 0010 reaffirmed).
+- The two serving Secrets mount at **separate** paths (`/var/run/karinokagi/tls/webhook` = `WEBHOOK_CERT_DIR`, `/var/run/karinokagi/tls/peer` = `PEER_CERT_DIR`); both mounts are non-optional so a missing mount fails the Pod closed (fail-closed, ADR 0013).
+
+### 3.2 Algorithm-driven rendering (cert-manager v1.22 key & usage rules)
+
+- Both chains default to `algorithm: MLDSA`, `size: 87`, `privateKey.rotationPolicy: Always`.
+- MLDSA Certificates MUST omit `signatureAlgorithm` and `encoding`, and MUST NOT include `key encipherment` in `spec.usages` (RFC 5480 / cert-manager v1.22 rules).
+- `karinokagi.tls.webhook.{algorithm,size}` and `karinokagi.tls.peer.{algorithm,size}` independently drive their chain; changing one MUST NOT flip the other.
+- The K8s ≤ 1.37 override (`--set karinokagi.tls.webhook.algorithm=ECDSA --set karinokagi.tls.webhook.size=521`) flips ONLY the webhook chain to ECDSA P-521 while the peer chain stays ML-DSA-87 (asserted by `TestHelmChartWebhookLegacyECDSAOverride` and the deterministic `e2e-kind.yaml` python check).
+- `:8444` CNSA 2.0 is enforced **in code** (`internal/peer/tls.go`: `MinVersion: tls.VersionTLS13`, `CurvePreferences: [tls.MLKEM1024, tls.SecP384r1MLKEM1024]`, `VerifyConnection` ML-DSA-87 policy, DNS-SAN verification preserved) with **no global `GODEBUG`**; the `--peer-tls-require-mldsa87=false` relaxation admits ECDSA P-521 ONLY and still fails closed on anything else.
+
+### 3.3 Schema composition (`values.karinokagi.schema.json` + offline `$ref`)
+
+- The new `karinokagi.tls.{webhook,peer}` block is declared in the tracked `values.karinokagi.schema.json` with `additionalProperties: false`, `algorithm` enum `MLDSA|ECDSA`, and `size` enum `{44,65,87,224,256,384,521}`; negative schema tests must reject invalid sizes/algorithms in BOTH `karinokagi.*` and `bjw-s-labs/common`.
+- The composed offline `values.schema.json` still resolves entirely via `#/$defs/common` (no remote `$ref` — `GHSA-93vf-7wpc-3qjq`), and `build-schema.sh` remains the sole composer.
+
+### 3.4 cert-manager feature-gate coupling
+
+- The ML-DSA-87 default requires cert-manager v1.22+ with `MLDSAPrivateKeys=true` on **both** the controller (top-level `featureGates`) and webhook (`webhook.featureGates`) — NOT `controller.extraArgs` (see PLAN-COMMENTS §13). `e2e-kind.yaml` and local KIND runs must set both; without the gate the split-PKI Certificates never become Ready and the fail-closed controller never starts.
+- Kind node image is Kubernetes 1.38.0 (`gcr.io/k8s-staging-kind/node:v1.38.0@sha256:d9355c0e...`) because `kindest/node` has not published v1.38.x (latest v1.37.0); the switch-back TODO must be honored once published.
+
+### 3.5 Upgrade collision avoidance (existing P-256 clusters)
+
+- The new chain names (`<fullname>-webhook-tls`, `<fullname>-peer-tls`, `<fullname>-webhook-ca-secret`, `<fullname>-peer-ca-secret`) deliberately avoid the stale `<fullname>-tls` / `-ca` / `-ca-secret` / `-ca-issuer` / `-serving-cert` objects so an upgrade never collides with stale P-256 Secrets mid-rollout.
+- The legacy single `karinokagi.certManager.tlsSecretName` override is removed and intentionally NOT aliased.
+- Migration requires a clean rollout/reinstall so all `replicas: 2` pods pick up the new peer CA bundle simultaneously; a partial rollout with mixed old/new CAs fails closed by design. Stale objects are deleted only after cutover (`NOTES.txt` documents the exact `kubectl delete` list).
+
+### 3.6 Findings (independently reviewed — signed off 1.0/6.0, 2026-12-30)
+
+| # | Severity | Scope | Root cause / failure mode | Required fix | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| PQC-1 | — | `deploy/helm/templates/cert-manager.yaml`, `internal/peer/tls.go`, `test/e2e/pqc_tls_test.go`, kind K8s 1.38 workflow | Split-PKI migration lands the webhook/peer chain split, CNSA 2.0 `:8444` enforcement, and K8s 1.38 kind baseline. | Independent reviewer walked §3.1–§3.5 against rendered `helm template` output and committed code — completed, signed off 2026-12-30. | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)**; plan coverage 7/7; all gates PASS (sole failure documented as a pre-existing macOS bash-3.2 environment issue, not a wave regression); security audit PASS. |
+
+**Sign-off (2026-12-30):** independent reviewer graded the PQC PKI migration wave (`0c2f9d4`, `d7df8d4`, `7679eaf`, `8247dcd`, `cd224d9`, `001c8ae`) **1.0/6.0 (best)** — "SIGNED OFF — zero required changes"; plan coverage 7/7; all verification gates pass; security audit PASS.

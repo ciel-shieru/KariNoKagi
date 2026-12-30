@@ -3,8 +3,7 @@ package identity_test
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -689,10 +688,11 @@ func (s staticPeerList) Discover(_ context.Context) ([]string, error) {
 	return s, nil
 }
 
-// writeTestCertBundle mints a DNS-SAN-only leaf cert (zero IP SANs) matching deploy/base/cert-manager.yaml.
+// writeTestCertBundle mints a DNS-SAN-only leaf cert (zero IP SANs) matching
+// the deploy/helm peer chain on the CNSA 2.0 ML-DSA-87 baseline (ADR 0013).
 func writeTestCertBundle(t *testing.T) string {
 	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatalf("ca key: %v", err)
 	}
@@ -705,13 +705,16 @@ func writeTestCertBundle(t *testing.T) string {
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
 	if err != nil {
 		t.Fatalf("ca cert: %v", err)
 	}
 	caCert, _ := x509.ParseCertificate(caDER)
 
-	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("leaf key: %v", err)
+	}
 	leafTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "karinokagi-peer.karinokagi.svc"},
@@ -722,15 +725,18 @@ func writeTestCertBundle(t *testing.T) string {
 		DNSNames:     []string{"karinokagi-peer.karinokagi.svc"},
 		IPAddresses:  nil,
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafKey.Public(), caKey)
 	if err != nil {
 		t.Fatalf("leaf cert: %v", err)
 	}
-	keyDER, _ := x509.MarshalECPrivateKey(leafKey)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatalf("leaf key marshal: %v", err)
+	}
 
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "tls.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "tls.key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "tls.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600)
 	return dir
 }

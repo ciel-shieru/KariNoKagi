@@ -3,11 +3,28 @@
 # data-plane rules, and provides 2 worker nodes so KariNoKagi's HA Deployment
 # (replicas: 2, podAntiAffinity, topologySpreadConstraints, PDB minAvailable: 1)
 # schedules replicas across distinct nodes.
+
+# Node image: Kubernetes 1.38.0 (ADR 0013 baseline — kube-apiserver 1.38+ verifies
+# ML-DSA-87 MutatingWebhookConfiguration serving certificates, which the default
+# ML-DSA-87 webhook PKI requires). Digest-pinned per AGENTS rule 4.
+#
+# PIN NOTE: kindest/node has NOT yet published a v1.38.x tag to Docker Hub (latest
+# published is v1.37.0, the kind v0.33.0 default). The digest below is the upstream
+# Kubernetes 1.38.0 node image that kubernetes-sigs/kind main itself pins as its
+# default (commit e0225587c286, 'bump default image to staging v1.38.0 node image'):
+#   gcr.io/k8s-staging-kind/node:v1.38.0@sha256:d9355c0e...
+# It is publicly pullable (anonymous) and is the only available K8s 1.38 node image.
+# TODO(step-4/follow-up): once kindest/node:v1.38.x is published to Docker Hub,
+# switch this pin to the published kindest/node tag (keeping the digest) and remove
+# the staging-registry dependency.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
   disableDefaultCNI: true
 nodes:
   - role: control-plane
+    image: gcr.io/k8s-staging-kind/node:v1.38.0@sha256:d9355c0efbe76d6e2c61bc00986953fa048bfdf987cecb4480de8080029ad770
   - role: worker
+    image: gcr.io/k8s-staging-kind/node:v1.38.0@sha256:d9355c0efbe76d6e2c61bc00986953fa048bfdf987cecb4480de8080029ad770
   - role: worker
+    image: gcr.io/k8s-staging-kind/node:v1.38.0@sha256:d9355c0efbe76d6e2c61bc00986953fa048bfdf987cecb4480de8080029ad770

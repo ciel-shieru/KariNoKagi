@@ -64,6 +64,9 @@ func TestLoadDefaultsAndEnvParsing(t *testing.T) {
 	if cfg.PeerTokenPath != "/var/run/secrets/karinokagi/peer/token" {
 		t.Errorf("PeerTokenPath = %q", cfg.PeerTokenPath)
 	}
+	if !cfg.PeerTLSRequireMLDSA87 {
+		t.Errorf("PeerTLSRequireMLDSA87 = %v, want default true (CNSA 2.0 fail-closed baseline)", cfg.PeerTLSRequireMLDSA87)
+	}
 	if cfg.NetworkPolicyKind != PolicyKindCilium {
 		t.Errorf("NetworkPolicyKind = %q, want %q", cfg.NetworkPolicyKind, PolicyKindCilium)
 	}
@@ -264,6 +267,59 @@ func TestPflagOverridesEnv(t *testing.T) {
 	}
 	if cfg.PeerTokenPath != "/custom/peer/token" {
 		t.Errorf("PeerTokenPath = %q, want /custom/peer/token", cfg.PeerTokenPath)
+	}
+}
+
+// TestPeerTLSRequireMLDSA87EnvAndFlag covers the ADR 0013 safeguard flag:
+// default true (CNSA 2.0), env-first override, pflag override, and fail-closed
+// parsing of invalid values.
+func TestPeerTLSRequireMLDSA87EnvAndFlag(t *testing.T) {
+	t.Parallel()
+
+	// Default: true.
+	cfg, err := LoadWithEnv(nil, baseValidEnv())
+	if err != nil {
+		t.Fatalf("LoadWithEnv(defaults) error: %v", err)
+	}
+	if !cfg.PeerTLSRequireMLDSA87 {
+		t.Errorf("default PeerTLSRequireMLDSA87 = %v, want true", cfg.PeerTLSRequireMLDSA87)
+	}
+
+	// Env override: false.
+	env := baseValidEnv()
+	env["PEER_TLS_REQUIRE_MLDASA87"] = "false"
+	cfg, err = LoadWithEnv(nil, env)
+	if err != nil {
+		t.Fatalf("LoadWithEnv(env=false) error: %v", err)
+	}
+	if cfg.PeerTLSRequireMLDSA87 {
+		t.Errorf("env PEER_TLS_REQUIRE_MLDASA87=false not honored: %v", cfg.PeerTLSRequireMLDSA87)
+	}
+
+	// Env override: true (explicit).
+	env["PEER_TLS_REQUIRE_MLDASA87"] = "true"
+	cfg, err = LoadWithEnv(nil, env)
+	if err != nil {
+		t.Fatalf("LoadWithEnv(env=true) error: %v", err)
+	}
+	if !cfg.PeerTLSRequireMLDSA87 {
+		t.Errorf("env PEER_TLS_REQUIRE_MLDASA87=true not honored: %v", cfg.PeerTLSRequireMLDSA87)
+	}
+
+	// Flag overrides env (pflag applied after env parse), consistent with all
+	// other flags.
+	cfg, err = LoadWithEnv([]string{"--peer-tls-require-mldsa87=false"}, env)
+	if err != nil {
+		t.Fatalf("LoadWithEnv(flag=false) error: %v", err)
+	}
+	if cfg.PeerTLSRequireMLDSA87 {
+		t.Errorf("flag --peer-tls-require-mldsa87=false did not override env: %v", cfg.PeerTLSRequireMLDSA87)
+	}
+
+	// Invalid env value fails closed at parse time.
+	env["PEER_TLS_REQUIRE_MLDASA87"] = "maybe"
+	if _, err := LoadWithEnv(nil, env); err == nil {
+		t.Fatal("expected invalid PEER_TLS_REQUIRE_MLDASA87 value to fail closed")
 	}
 }
 
