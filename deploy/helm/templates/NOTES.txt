@@ -28,6 +28,51 @@ KariNoKagi has been installed into namespace {{ $ns }}.
 
 4. Point enrolled agent harnesses and MCP clients to:
    http://{{ $mainSvc }}.{{ $ns }}.svc:8080/mcp
+
+TLS: two completely isolated 2-tier cert-manager PKI chains (ADR 0013), each
+defaulting to ML-DSA-87:
+  - Webhook chain (:8443 /mutate-pod): Certificate {{ include "karinokagi.webhookRootCAName" . }} (isCA)
+    -> Issuer {{ include "karinokagi.webhookCAIssuerName" . }} -> Certificate
+    {{ include "karinokagi.webhookServingCertName" . }} -> Secret {{ include "karinokagi.webhookTLSName" . }},
+    mounted at /var/run/karinokagi/tls/webhook (WEBHOOK_CERT_DIR).
+  - Peer chain (:8444 RAM mesh): Certificate {{ include "karinokagi.peerRootCAName" . }} (isCA)
+    -> Issuer {{ include "karinokagi.peerCAIssuerName" . }} -> Certificate
+    {{ include "karinokagi.peerServingCertName" . }} -> Secret {{ include "karinokagi.peerTLSName" . }},
+    mounted at /var/run/karinokagi/tls/peer (PEER_CERT_DIR; its ca.crt is the
+    peer CA bundle used for fail-closed replica-to-replica verification).
+
+The MutatingWebhookConfiguration CA injection points strictly at the webhook
+root CA Certificate (cert-manager.io/inject-ca-from: {{ $ns }}/{{ include "karinokagi.webhookRootCAName" . }}).
+
+Baseline: the ML-DSA-87 default requires Kubernetes 1.38+ and cert-manager v1.22+
+with --feature-gates=MLDSAPrivateKeys=true enabled on BOTH the controller and
+webhook components. On Kubernetes 1.37 and below, kube-apiserver cannot verify
+ML-DSA serving certificates: override ONLY the webhook chain to manual ECDSA
+P-521 (the peer chain stays ML-DSA-87; peer verification is KariNoKagi code):
+
+  karinokagi:
+    tls:
+      webhook:
+        algorithm: ECDSA
+        size: 521
+
+Bring-your-own Secrets: set karinokagi.tls.webhook.secretName and/or
+karinokagi.tls.peer.secretName to mount pre-provisioned Secrets instead of the
+generated ones (required when karinokagi.certManager.enabled=false; pair the
+webhook Secret with a base64 PEM CA bundle in karinokagi.webhook.caBundle).
+The legacy single karinokagi.certManager.tlsSecretName override was removed with
+the shared P-256 PKI and is intentionally NOT aliased: the old <fullname>-tls
+Secret is never reused for the new dual-mount layout.
+
+Upgrading an existing P-256 deployment: the new chain names deliberately avoid
+the stale <fullname>-tls / <fullname>-ca / <fullname>-ca-secret /
+<fullname>-serving-cert objects, so do a clean rollout/reinstall so all
+replicas pick up the new peer CA bundle simultaneously (a partial rollout with
+mixed old/new CAs fails closed by design). After verifying the new Secrets,
+delete the stale objects: kubectl -n {{ $ns }} delete secret,certificate,issuer
+{{ include "karinokagi.fullname" . }}-tls {{ include "karinokagi.fullname" . }}-ca-secret
+{{ include "karinokagi.fullname" . }}-ca {{ include "karinokagi.fullname" . }}-ca-issuer
+{{ include "karinokagi.fullname" . }}-serving-cert --ignore-not-found
 {{- if empty .Values.karinokagi.authorizedSubjects }}
 
 WARNING: `karinokagi.authorizedSubjects` is currently empty. KariNoKagi fails closed on startup

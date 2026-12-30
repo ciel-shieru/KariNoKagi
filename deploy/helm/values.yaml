@@ -142,16 +142,41 @@ karinokagi:
     pushover:
       apiURL: "https://api.pushover.net/1/messages.json"
 
-  # 2-tier ECDSA P-256 cert-manager PKI for webhook (:8443) and internal peer TLS 1.3 mesh (:8444).
+  # Shared cert-manager PKI settings for the two isolated 2-tier chains
+  # (webhook :8443 and peer :8444) defined under karinokagi.tls below (ADR 0013,
+  # superseding the single shared ECDSA P-256 PKI of ADR 0010). The duration/
+  # renewBefore skew is preserved for both chains (ADR 0010 principle).
   certManager:
     enabled: true
     clusterDomain: "cluster.local"
-    # Override TLS Secret name when bringing your own certificates (certManager.enabled: false).
-    tlsSecretName: ""
     caDuration: "43800h"
     caRenewBefore: "8760h"
     certDuration: "2160h"
     certRenewBefore: "360h"
+
+  # Two completely isolated 2-tier cert-manager PKI chains (ADR 0013): one for
+  # the :8443 webhook (:8443 /mutate-pod) and one for the :8444 peer RAM mesh,
+  # each with its own root CA, CA Issuer, serving Certificate, and TLS Secret.
+  tls:
+    webhook:
+      # Default baseline requires Kubernetes 1.38+ and cert-manager v1.22+
+      # (MLDSAPrivateKeys=true on controller AND webhook). For Kubernetes 1.37
+      # and below, override to algorithm: ECDSA, size: 521 (flips the whole
+      # webhook chain; the peer chain stays ML-DSA-87).
+      algorithm: MLDSA
+      size: 87
+      # Bring-your-own serving TLS Secret name (e.g. with certManager.enabled:
+      # false). Empty renders the generated <fullname>-webhook-tls.
+      secretName: ""
+    peer:
+      # Both endpoints are Go 1.27 cmd/karinokagi replicas; keep ML-DSA-87.
+      # Override to ECDSA/521 only if cert-manager < v1.22 or MLDSAPrivateKeys
+      # is disabled.
+      algorithm: MLDSA
+      size: 87
+      # Bring-your-own serving TLS Secret name. Empty renders the generated
+      # <fullname>-peer-tls.
+      secretName: ""
 
   # Layer 2 MutatingWebhookConfiguration settings.
   webhook:
@@ -324,15 +349,30 @@ service:
         targetPort: peer
         protocol: TCP
 
-# bjw-s-labs/common Volumes: TLS cert secret, custom-audience projected peer SA token, and RAM /tmp.
+# bjw-s-labs/common Volumes: isolated webhook/peer TLS secret volumes,
+# custom-audience projected peer SA token, and RAM /tmp.
 persistence:
-  tls-certs:
+  # Webhook serving TLS Secret (tls.crt/tls.key plus cert-manager-written ca.crt),
+  # mounted at WEBHOOK_CERT_DIR=/var/run/karinokagi/tls/webhook. Non-optional:
+  # missing mount fails the Pod closed (fail-closed, ADR 0013).
+  webhook-tls:
     enabled: true
     type: secret
-    name: '{{ include "karinokagi.tlsSecretName" . }}'
+    name: '{{ include "karinokagi.webhookTLSName" . }}'
     defaultMode: 288
     globalMounts:
-      - path: /var/run/karinokagi/tls
+      - path: /var/run/karinokagi/tls/webhook
+        readOnly: true
+  # Peer serving TLS Secret (tls.crt/tls.key plus ca.crt = peer CA bundle),
+  # mounted at PEER_CERT_DIR=/var/run/karinokagi/tls/peer. Non-optional:
+  # missing mount fails the Pod closed (fail-closed, ADR 0013).
+  peer-tls:
+    enabled: true
+    type: secret
+    name: '{{ include "karinokagi.peerTLSName" . }}'
+    defaultMode: 288
+    globalMounts:
+      - path: /var/run/karinokagi/tls/peer
         readOnly: true
   peer-token:
     enabled: true

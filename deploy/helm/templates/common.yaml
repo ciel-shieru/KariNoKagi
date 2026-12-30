@@ -20,9 +20,9 @@ overrides under controllers.karinokagi.containers.karinokagi.env / envFrom.
     "METRICS_LISTEN_ADDR" ":8081"
     "HEALTH_PROBE_ADDR" ":8082"
     "WEBHOOK_LISTEN_ADDR" ":8443"
-    "WEBHOOK_CERT_DIR" "/var/run/karinokagi/tls"
+    "WEBHOOK_CERT_DIR" "/var/run/karinokagi/tls/webhook"
     "PEER_LISTEN_ADDR" ":8444"
-    "PEER_CERT_DIR" "/var/run/karinokagi/tls"
+    "PEER_CERT_DIR" "/var/run/karinokagi/tls/peer"
     "PEER_HEADLESS_SERVICE" $peerSvcName
     "PEER_TOKEN_PATH" "/var/run/secrets/karinokagi/peer/token"
     "LEADER_ELECTION_ENABLED" (dig "leaderElection" "enabled" true $k | toString)

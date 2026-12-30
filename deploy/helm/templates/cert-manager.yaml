@@ -1,14 +1,41 @@
+{{- /*
+Two completely isolated 2-tier cert-manager PKIs (ADR 0013):
+  - Webhook chain: shared selfsigned Issuer -> <fullname>-webhook-root-ca (isCA)
+    -> <fullname>-webhook-ca-issuer -> <fullname>-webhook-serving-cert ->
+    <fullname>-webhook-tls Secret, serving :8443 /mutate-pod webhook traffic only.
+  - Peer chain: shared selfsigned Issuer -> <fullname>-peer-root-ca (isCA)
+    -> <fullname>-peer-ca-issuer -> <fullname>-peer-serving-cert ->
+    <fullname>-peer-tls Secret, serving the :8444 replica-to-replica RAM mesh only.
+
+Defaults to ML-DSA-87 on a Kubernetes 1.38+ / cert-manager v1.22+ baseline
+(MLDSAPrivateKeys=true on controller AND webhook). Kubernetes 1.37 and below:
+override karinokagi.tls.webhook to { algorithm: ECDSA, size: 521 } — the override
+flips the WHOLE webhook chain while the peer chain stays ML-DSA-87 (peer
+verification is KariNoKagi code, not kube-apiserver, so it needs no legacy
+fallback). Every Certificate template uses privateKey.rotationPolicy: Always and
+signature-only usages (never key encipherment; RFC 5480 / ADR 0010);
+signatureAlgorithm and encoding are never rendered (cert-manager v1.22 defaults).
+DNS SANs only, zero IP SANs (ADR 0010 reaffirmed).
+*/ -}}
 {{- if .Values.karinokagi.certManager.enabled }}
 {{- $ns := .Release.Namespace -}}
 {{- $mainSvc := include "karinokagi.mainServiceName" . -}}
 {{- $peerSvc := include "karinokagi.peerServiceName" . -}}
 {{- $clusterDomain := .Values.karinokagi.certManager.clusterDomain | default "cluster.local" -}}
 {{- $selfSignedIssuer := include "karinokagi.selfSignedIssuerName" . -}}
-{{- $caCert := include "karinokagi.caCertName" . -}}
-{{- $caSecret := include "karinokagi.caSecretName" . -}}
-{{- $caIssuer := include "karinokagi.caIssuerName" . -}}
-{{- $servingCert := include "karinokagi.servingCertName" . -}}
-{{- $tlsSecret := include "karinokagi.tlsSecretName" . -}}
+{{- $cm := .Values.karinokagi.certManager -}}
+{{- $whTLSValues := dig "tls" "webhook" dict .Values.karinokagi -}}
+{{- $peerTLSValues := dig "tls" "peer" dict .Values.karinokagi -}}
+{{- $whRootCA := include "karinokagi.webhookRootCAName" . -}}
+{{- $whCASecret := include "karinokagi.webhookCASecretName" . -}}
+{{- $whCAIssuer := include "karinokagi.webhookCAIssuerName" . -}}
+{{- $whServingCert := include "karinokagi.webhookServingCertName" . -}}
+{{- $whTLSName := include "karinokagi.webhookTLSName" . -}}
+{{- $peerRootCA := include "karinokagi.peerRootCAName" . -}}
+{{- $peerCASecret := include "karinokagi.peerCASecretName" . -}}
+{{- $peerCAIssuer := include "karinokagi.peerCAIssuerName" . -}}
+{{- $peerServingCert := include "karinokagi.peerServingCertName" . -}}
+{{- $peerTLSName := include "karinokagi.peerTLSName" . -}}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -23,20 +50,19 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: {{ $caCert }}
+  name: {{ $whRootCA }}
   namespace: {{ $ns }}
   labels:
     {{- include "karinokagi.labels" . | nindent 4 }}
     app.kubernetes.io/component: tls
 spec:
   isCA: true
-  commonName: {{ $caCert }}
-  secretName: {{ $caSecret }}
-  duration: {{ .Values.karinokagi.certManager.caDuration | default "43800h" }}
-  renewBefore: {{ .Values.karinokagi.certManager.caRenewBefore | default "8760h" }}
+  commonName: {{ $whRootCA }}
+  secretName: {{ $whCASecret }}
+  duration: {{ $cm.caDuration | default "43800h" }}
+  renewBefore: {{ $cm.caRenewBefore | default "8760h" }}
   privateKey:
-    algorithm: ECDSA
-    size: 256
+{{- include "karinokagi.tlsPrivateKey" $whTLSValues | nindent 4 }}
   usages:
     - digital signature
     - cert sign
@@ -48,44 +74,104 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
-  name: {{ $caIssuer }}
+  name: {{ $whCAIssuer }}
   namespace: {{ $ns }}
   labels:
     {{- include "karinokagi.labels" . | nindent 4 }}
     app.kubernetes.io/component: tls
 spec:
   ca:
-    secretName: {{ $caSecret }}
+    secretName: {{ $whCASecret }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: {{ $servingCert }}
+  name: {{ $whServingCert }}
   namespace: {{ $ns }}
   labels:
     {{- include "karinokagi.labels" . | nindent 4 }}
     app.kubernetes.io/component: tls
 spec:
-  secretName: {{ $tlsSecret }}
-  duration: {{ .Values.karinokagi.certManager.certDuration | default "2160h" }}
-  renewBefore: {{ .Values.karinokagi.certManager.certRenewBefore | default "360h" }}
+  secretName: {{ $whTLSName }}
+  duration: {{ $cm.certDuration | default "2160h" }}
+  renewBefore: {{ $cm.certRenewBefore | default "360h" }}
   commonName: {{ printf "%s.%s.svc" $mainSvc $ns }}
   privateKey:
-    algorithm: ECDSA
-    size: 256
-    rotationPolicy: Always
+{{- include "karinokagi.tlsPrivateKey" $whTLSValues | nindent 4 }}
   usages:
     - server auth
     - digital signature
-  # DNS SANs only (zero IP SANs) covering webhook service and headless peer mesh.
+  # Webhook traffic only: main service DNS SANs (zero IP SANs, ADR 0010).
   dnsNames:
     - {{ printf "%s.%s.svc" $mainSvc $ns }}
     - {{ printf "%s.%s.svc.%s" $mainSvc $ns $clusterDomain }}
+  issuerRef:
+    kind: Issuer
+    name: {{ $whCAIssuer }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $peerRootCA }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls
+spec:
+  isCA: true
+  commonName: {{ $peerRootCA }}
+  secretName: {{ $peerCASecret }}
+  duration: {{ $cm.caDuration | default "43800h" }}
+  renewBefore: {{ $cm.caRenewBefore | default "8760h" }}
+  privateKey:
+{{- include "karinokagi.tlsPrivateKey" $peerTLSValues | nindent 4 }}
+  usages:
+    - digital signature
+    - cert sign
+    - crl sign
+  issuerRef:
+    kind: Issuer
+    name: {{ $selfSignedIssuer }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $peerCAIssuer }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls
+spec:
+  ca:
+    secretName: {{ $peerCASecret }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $peerServingCert }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "karinokagi.labels" . | nindent 4 }}
+    app.kubernetes.io/component: tls
+spec:
+  secretName: {{ $peerTLSName }}
+  duration: {{ $cm.certDuration | default "2160h" }}
+  renewBefore: {{ $cm.certRenewBefore | default "360h" }}
+  commonName: {{ printf "%s.%s.svc" $peerSvc $ns }}
+  privateKey:
+{{- include "karinokagi.tlsPrivateKey" $peerTLSValues | nindent 4 }}
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+  # Peer mesh only: headless peer service DNS SANs + replica wildcards
+  # (zero IP SANs, ADR 0010). Main-service SANs are intentionally absent.
+  dnsNames:
     - {{ printf "%s.%s.svc" $peerSvc $ns }}
     - {{ printf "%s.%s.svc.%s" $peerSvc $ns $clusterDomain }}
     - {{ printf "*.%s.%s.svc" $peerSvc $ns | quote }}
     - {{ printf "*.%s.%s.svc.%s" $peerSvc $ns $clusterDomain | quote }}
   issuerRef:
     kind: Issuer
-    name: {{ $caIssuer }}
+    name: {{ $peerCAIssuer }}
 {{- end }}
