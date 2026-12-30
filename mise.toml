@@ -12,6 +12,7 @@ shellcheck = "0.12.0"
 syft = "1.58.0"
 cosign = "3.1.7"
 helm = "4.3.3"
+"aqua:rhysd/actionlint" = "1.7.12"
 
 [tasks.verify]
 description = "Verify Go module dependencies against go.sum"
@@ -77,6 +78,10 @@ description = "Run end-to-end tests against a kind Kubernetes cluster"
 depends = ["helm-prepare"]
 env = { CGO_ENABLED = "1" }
 run = "go test -tags=e2e -race -shuffle=on -count=1 -timeout=20m -v ./test/e2e/..."
+
+[tasks.lint-workflows]
+description = "Static analysis of GitHub Actions workflows (actionlint)"
+run = "actionlint .github/workflows/*.yaml"
 
 [tasks.build]
 description = "Build deterministic static karinokagi binary"

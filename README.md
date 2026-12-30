@@ -112,12 +112,12 @@ KariNoKagi publishes its Helm chart and multi-arch (`linux/amd64`, `linux/arm64`
 
 ### 1. Verify Chart & Image Signatures (Recommended)
 
-Every release tag (`v*.*.*`) signs the OCI Helm chart and container image digest with keyless Sigstore `cosign` and attaches an SPDX JSON SBOM attestation. *(OCI Helm chart versions omit the leading `v`, e.g. `0.1.0`.)*
+Every published GitHub Release — cut via `gh release create`, the GitHub UI, or the `gh-release` skill, with a bare (`0.0.1`) or `v`-prefixed (`v1.2.3`) semver tag — signs the OCI Helm chart and container image digest with keyless Sigstore `cosign` and attaches an SPDX JSON SBOM attestation; the Release's `published` event is what triggers the signing/publishing workflow. *(OCI Helm chart versions omit the leading `v`, e.g. `0.1.0`.)*
 
 ```bash
 VERSION="0.1.0"
 OIDC_ISSUER="https://token.actions.githubusercontent.com"
-IDENTITY_REGEXP='^https://github\.com/ciel-shieru/KariNoKagi/\.github/workflows/release\.yaml@refs/tags/v'
+IDENTITY_REGEXP='^https://github\.com/ciel-shieru/KariNoKagi/\.github/workflows/release\.yaml@refs/tags/'
 
 # Verify OCI Helm chart signature and SPDX SBOM attestation
 cosign verify \

@@ -1,9 +1,8 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  release:
+    types: [published]
 
 concurrency:
   group: release-${{ github.ref }}
@@ -14,79 +13,83 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
+  RELEASE_TAG: ${{ github.event.release.tag_name }}
 
 jobs:
   verify:
     name: Pre-Release Verification
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+    uses: ./.github/workflows/ci.yaml   # ci.yaml gained a workflow_call trigger (DRY)
 
-      - name: Install toolchain from mise.toml
-        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
-        with:
-          version: "2026.12.19"
-          cache: true
-
-      - name: Verify modules, lint, vulncheck, Helm chart, unit tests, and hooks
-        run: |
-          set -euo pipefail
-          mise run verify
-          mise run lint
-          mise run vulncheck
-          mise run helm-lint
-          mise run test
-          mise run test-hooks
-
-  binaries:
-    name: Build, SBOM, Sign & Publish Binaries
+  build:
+    name: Build & Publish Registry Artifacts
     needs: verify
-    runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
+      packages: write      # caller-side explicit grant: a called workflow's token scopes can
+                           # only be DOWNGRADED from the caller, so the release-mode ghcr push
+                           # steps in build.yaml need packages: write granted HERE (ADR 0014
+                           # trust model). build.yaml's direct push/PR mode stays inert: its
+                           # registry steps are if:-gated and fork-PR tokens are read-only.
+    uses: ./.github/workflows/build.yaml
+    with:
+      tag: ${{ github.event.release.tag_name }}
+      push_image: true
+      push_chart: true
+      # chart_version intentionally omitted: build.yaml derives ${tag#v} in release mode
+
+  publish:
+    name: Sign, Attest & Upload Release Assets
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write      # gh release upload to the existing release
+      packages: write      # cosign pushes signatures/attestations INTO ghcr (registry storage)
+      id-token: write      # keyless (Fulcio OIDC) signing/attestation
+      actions: read        # cross-run download of build.yaml artifacts
+      # NOTE: no attestations scope — cosign does not use GitHub's artifact-attestation API (ADR 0014).
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install toolchain from mise.toml (Go, Syft, Cosign)
-        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      - name: Install toolchain from mise.toml (Cosign)
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
         with:
           version: "2026.12.19"
           cache: true
 
-      - name: Build deterministic multi-arch binaries and archives
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          mise run verify
-          for arch in amd64 arm64; do
-            out_dir="dist/stage-linux-${arch}"
-            mkdir -p "${out_dir}"
-            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
-              mise exec -- go build -trimpath -buildvcs=false -ldflags="-s -w" \
-              -o "${out_dir}/karinokagi" ./cmd/karinokagi
-            cp LICENSE README.md "${out_dir}/"
-            archive="dist/karinokagi_${TAG}_linux_${arch}.tar.gz"
-            tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
-              -C "${out_dir}" -cf - karinokagi LICENSE README.md | gzip -n > "${archive}"
-            rm -rf "${out_dir}"
-          done
-          (cd dist && sha256sum karinokagi_*.tar.gz > SHA256SUMS)
+      - name: Download built release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: karinokagi-binaries
+          path: dist
+          run-id: ${{ needs.build.outputs.build-run-id }}
+          github-token: ${{ github.token }}
 
-      - name: Generate SPDX SBOMs for release archives
-        run: |
-          set -euo pipefail
-          for archive in dist/karinokagi_*.tar.gz; do
-            mise exec -- syft scan "file:${archive}" -o "spdx-json=${archive}.spdx.json"
-          done
+      - name: Download image SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-sbom-spdx
+          path: .
+          run-id: ${{ needs.build.outputs.build-run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download Helm chart package + SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: helm-chart-package
+          path: chart-dist
+          run-id: ${{ needs.build.outputs.build-run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Log in to GitHub Container Registry (for cosign signature/attestation storage)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Sign release archives, SBOMs, and SHA256SUMS with keyless Cosign
         run: |
@@ -97,15 +100,37 @@ jobs:
               "${artifact}"
           done
 
-      - name: Publish GitHub Release
+      - name: Sign digest and attest OCI image with keyless Cosign
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          IMAGE_DIGEST_REF: ${{ needs.build.outputs.image-ref }}@${{ needs.build.outputs.image-digest }}
         run: |
           set -euo pipefail
-          gh release create "${TAG}" \
-            --verify-tag \
-            --generate-notes \
+          mise exec -- cosign sign --yes "${IMAGE_DIGEST_REF}"
+          mise exec -- cosign attest --yes \
+            --predicate image.spdx.json \
+            --type spdxjson \
+            "${IMAGE_DIGEST_REF}"
+
+      - name: Sign digest and attest OCI chart with keyless Cosign
+        env:
+          CHART_DIGEST_REF: ${{ needs.build.outputs.chart-ref }}@${{ needs.build.outputs.chart-digest }}
+        run: |
+          set -euo pipefail
+          chart_tgz="$(ls chart-dist/karinokagi-*.tgz)"
+          test -f "${chart_tgz}"
+          mise exec -- cosign sign --yes "${CHART_DIGEST_REF}"
+          mise exec -- cosign attest --yes \
+            --predicate chart-dist/chart.spdx.json \
+            --type spdxjson \
+            "${CHART_DIGEST_REF}"
+
+      - name: Upload assets to the published GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          gh release upload "${TAG}" --clobber \
             dist/karinokagi_*.tar.gz \
             dist/karinokagi_*.tar.gz.spdx.json \
             dist/karinokagi_*.tar.gz.sigstore.json \
@@ -113,192 +138,16 @@ jobs:
             dist/SHA256SUMS \
             dist/SHA256SUMS.sigstore.json
 
-  container:
-    name: Build, Sign & Attest Multi-Arch OCI Image
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install toolchain from mise.toml (Syft, Cosign)
-        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
-        with:
-          version: "2026.12.19"
-          cache: true
-
-      - name: Normalize lowercase OCI image name
-        id: image
+      - name: Summarize supply-chain references in the run summary
         env:
-          REGISTRY: ${{ env.REGISTRY }}
-          REPOSITORY: ${{ github.repository }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.image-digest }}
+          CHART_DIGEST: ${{ needs.build.outputs.chart-digest }}
+          CHART_VERSION: ${{ needs.build.outputs.chart-version }}
         run: |
           set -euo pipefail
-          lower_ref="$(printf '%s/%s' "${REGISTRY}" "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          printf 'ref=%s\n' "${lower_ref}" >> "${GITHUB_OUTPUT}"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ steps.image.outputs.ref }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-
-      - name: Build and push multi-arch OCI image
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Generate SPDX SBOM, sign digest, and attest OCI image with keyless Cosign
-        env:
-          IMAGE_DIGEST_REF: ${{ steps.image.outputs.ref }}@${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          mise exec -- syft scan "registry:${IMAGE_DIGEST_REF}" -o spdx-json=image.spdx.json
-          mise exec -- cosign sign --yes "${IMAGE_DIGEST_REF}"
-          mise exec -- cosign attest --yes \
-            --predicate image.spdx.json \
-            --type spdxjson \
-            "${IMAGE_DIGEST_REF}"
-
-      - name: Upload container image SPDX SBOM artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: image-sbom-spdx
-          path: image.spdx.json
-          retention-days: 30
-
-  helm:
-    name: Package, Push, Sign & Attest OCI Helm Chart
-    needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install toolchain from mise.toml (Helm, Syft, Cosign)
-        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
-        with:
-          version: "2026.12.19"
-          cache: true
-
-      - name: Normalize lowercase OCI chart repository and chart version
-        id: chart
-        env:
-          REGISTRY: ${{ env.REGISTRY }}
-          REPOSITORY: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          repo_lower="$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          chart_version="${TAG#v}"
-          printf 'repo=%s/%s/charts\n' "${REGISTRY}" "${repo_lower}" >> "${GITHUB_OUTPUT}"
-          printf 'ref=%s/%s/charts/karinokagi\n' "${REGISTRY}" "${repo_lower}" >> "${GITHUB_OUTPUT}"
-          printf 'version=%s\n' "${chart_version}" >> "${GITHUB_OUTPUT}"
-
-      - name: Log in to GitHub Container Registry (Cosign & OCI)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Log in to GitHub Container Registry (Helm)
-        env:
-          REGISTRY: ${{ env.REGISTRY }}
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s' "${GHCR_TOKEN}" | mise exec -- helm registry login "${REGISTRY}" \
-            --username "${GHCR_USERNAME}" \
-            --password-stdin
-
-      - name: Build chart dependencies, compose schema, lint, and package chart
-        env:
-          CHART_VERSION: ${{ steps.chart.outputs.version }}
-        run: |
-          set -euo pipefail
-          mise run helm-lint
-          mkdir -p dist
-          mise exec -- helm package deploy/helm \
-            --version "${CHART_VERSION}" \
-            --app-version "${CHART_VERSION}" \
-            --destination dist
-          chart_tgz="dist/karinokagi-${CHART_VERSION}.tgz"
-          test -f "${chart_tgz}"
-          tar -tzf "${chart_tgz}" | grep -qx "karinokagi/values.schema.json"
-
-      - name: Push OCI Helm chart and capture immutable digest
-        id: push
-        env:
-          CHART_REPO: ${{ steps.chart.outputs.repo }}
-          CHART_VERSION: ${{ steps.chart.outputs.version }}
-        run: |
-          set -euo pipefail
-          chart_tgz="dist/karinokagi-${CHART_VERSION}.tgz"
-          push_out="$(mise exec -- helm push "${chart_tgz}" "oci://${CHART_REPO}" 2>&1)"
-          printf '%s\n' "${push_out}"
-          digest="$(printf '%s\n' "${push_out}" | awk '/^Digest: / {print $2; exit}')"
-          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "error: failed to capture valid OCI chart digest from helm push output" >&2
-            exit 1
-          fi
-          printf 'digest=%s\n' "${digest}" >> "${GITHUB_OUTPUT}"
-
-      - name: Generate SPDX SBOM, sign digest, and attest OCI chart with keyless Cosign
-        env:
-          CHART_TGZ: dist/karinokagi-${{ steps.chart.outputs.version }}.tgz
-          CHART_DIGEST_REF: ${{ steps.chart.outputs.ref }}@${{ steps.push.outputs.digest }}
-        run: |
-          set -euo pipefail
-          mise exec -- syft scan "file:${CHART_TGZ}" -o spdx-json=chart.spdx.json
-          mise exec -- cosign sign --yes "${CHART_DIGEST_REF}"
-          mise exec -- cosign attest --yes \
-            --predicate chart.spdx.json \
-            --type spdxjson \
-            "${CHART_DIGEST_REF}"
-
-      - name: Upload Helm chart SPDX SBOM artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: helm-chart-sbom-spdx
-          path: chart.spdx.json
-          retention-days: 30
+          test -n "${IMAGE_DIGEST}" && test -n "${CHART_DIGEST}"   # fail-closed digest guard
+          {
+            echo "## Release supply chain"
+            echo "- Image: \`${IMAGE_DIGEST}\` (signed + SPDX attested, keyless)"
+            echo "- Chart: version ${CHART_VERSION}, digest \`${CHART_DIGEST}\` (signed + SPDX attested, keyless)"
+          } >> "${GITHUB_STEP_SUMMARY}"
