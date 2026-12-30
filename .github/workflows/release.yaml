@@ -145,7 +145,11 @@ jobs:
           CHART_VERSION: ${{ needs.build.outputs.chart-version }}
         run: |
           set -euo pipefail
-          test -n "${IMAGE_DIGEST}" && test -n "${CHART_DIGEST}"   # fail-closed digest guard
+          # Security audit F-1: `test -n A && test -n B` does NOT abort under `set -e` when the
+          # first test fails (the AND-list short-circuits and the exempt-command rule applies);
+          # `${VAR:?}` fails closed on both unset and set-but-empty values (verified empirically).
+          : "${IMAGE_DIGEST:?empty image digest from build job}"
+          : "${CHART_DIGEST:?empty chart digest from build job}"
           {
             echo "## Release supply chain"
             echo "- Image: \`${IMAGE_DIGEST}\` (signed + SPDX attested, keyless)"
