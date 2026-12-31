@@ -1,0 +1,384 @@
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Build tag: release tag name (e.g. 0.0.1 or v1.2.3). Ignored on direct push/PR triggers."
+        required: true
+        type: string
+      push_image:
+        description: "Push multi-arch image to ghcr (release only)."
+        required: false
+        type: boolean
+        default: false
+      push_chart:
+        description: "Push OCI Helm chart to ghcr (release only)."
+        required: false
+        type: boolean
+        default: false
+      chart_version:
+        description: "Optional Helm chart version override; defaults to tag-minus-'v' in release mode, else Chart.yaml version."
+        required: false
+        type: string
+        default: ""
+    outputs:
+      build-run-id:
+        description: "Run id of THIS (child) run; caller uses it with download-artifact run-id."
+        value: ${{ jobs.image.outputs.build-run-id }}
+      image-ref:
+        value: ${{ jobs.image.outputs.image-ref }}
+      image-digest:
+        value: ${{ jobs.image.outputs.image-digest }}
+      chart-ref:
+        value: ${{ jobs.chart.outputs.chart-ref }}
+      chart-digest:
+        value: ${{ jobs.chart.outputs.chart-digest }}
+      chart-version:
+        value: ${{ jobs.chart.outputs.chart-version }}
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  binaries:
+    name: Build Deterministic Multi-Arch Binaries, Archives & SBOMs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read        # NOTHING else. No signing here — ever.
+    outputs:
+      build_tag: ${{ steps.params.outputs.build_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from mise.toml (Go, Syft)
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        with:
+          version: "2026.12.19"
+          cache: true
+
+      - name: Resolve build parameters
+        id: params
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUSH_IMAGE: ${{ inputs.push_image }}
+          INPUT_PUSH_CHART: ${{ inputs.push_chart }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            build_tag="${INPUT_TAG}"
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            build_tag="pr-${PR_NUMBER:?missing PR number}"
+          else
+            build_tag="${GITHUB_REF_NAME:?missing ref name}"
+          fi
+          push_image="${INPUT_PUSH_IMAGE:-false}"
+          push_chart="${INPUT_PUSH_CHART:-false}"
+          [ "${push_image}" = "true" ] || push_image="false"
+          [ "${push_chart}" = "true" ] || push_chart="false"
+          if [ "${push_image}" = "true" ] || [ "${push_chart}" = "true" ]; then
+            release_mode="true"
+          else
+            release_mode="false"
+          fi
+          # Fail-closed: a release tag must look like semver (tolerates bare 0.0.1 and v1.2.3)
+          if [ "${release_mode}" = "true" ] && [[ ! "${build_tag}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: release build tag '${build_tag}' is not semver (with or without leading 'v')" >&2
+            exit 1
+          fi
+          {
+            printf 'build_tag=%s\n' "${build_tag}"
+            printf 'push_image=%s\n' "${push_image}"
+            printf 'push_chart=%s\n' "${push_chart}"
+            printf 'release_mode=%s\n' "${release_mode}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build deterministic multi-arch binaries and archives
+        env:
+          TAG: ${{ steps.params.outputs.build_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            out_dir="dist/stage-linux-${arch}"
+            mkdir -p "${out_dir}"
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              mise exec -- go build -trimpath -buildvcs=false -ldflags="-s -w" \
+              -o "${out_dir}/karinokagi" ./cmd/karinokagi
+            cp LICENSE README.md "${out_dir}/"
+            archive="dist/karinokagi_${TAG}_linux_${arch}.tar.gz"
+            tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+              -C "${out_dir}" -cf - karinokagi LICENSE README.md | gzip -n > "${archive}"
+            rm -rf "${out_dir}"
+          done
+          (cd dist && sha256sum karinokagi_*.tar.gz > SHA256SUMS)
+
+      - name: Generate SPDX SBOMs for release archives
+        run: |
+          set -euo pipefail
+          for archive in dist/karinokagi_*.tar.gz; do
+            mise exec -- syft scan "file:${archive}" -o "spdx-json=${archive}.spdx.json"
+          done
+
+      - name: Upload binary artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: karinokagi-binaries
+          path: dist/
+          retention-days: 14
+
+  image:
+    name: Build Multi-Arch OCI Image (Push Only in Release Mode)
+    needs: binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write      # static; consumed ONLY by the gated ghcr login + push steps
+      # NOTE: no id-token, no attestations — signing is release.yaml's job.
+    outputs:
+      build-run-id: ${{ github.run_id }}
+      image-ref: ${{ steps.image.outputs.ref }}
+      image-digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from mise.toml (Syft)
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        with:
+          version: "2026.12.19"
+          cache: true
+
+      - name: Resolve release mode
+        id: mode
+        env:
+          INPUT_PUSH_IMAGE: ${{ inputs.push_image }}
+        run: |
+          set -euo pipefail
+          push_image="${INPUT_PUSH_IMAGE:-false}"
+          [ "${push_image}" = "true" ] || push_image="false"
+          printf 'push_image=%s\n' "${push_image}" >> "${GITHUB_OUTPUT}"
+
+      - name: Normalize lowercase OCI image name
+        id: image
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          lower_ref="$(printf '%s/%s' "${REGISTRY}" "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          printf 'ref=%s\n' "${lower_ref}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        # UNGATED — exact parity with the current proven release.yaml; both arches
+        # are built/validated on every push/PR. Only login+push are gated.
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: ${{ steps.mode.outputs.push_image == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.image.outputs.ref }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build multi-arch OCI image (push only in release mode)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.mode.outputs.push_image == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # SBOM PLACEMENT (ADR 0014): generated HERE, in the job that owns the pushed
+      # digest, shipped as an artifact; release.yaml only downloads and attests it.
+      - name: Generate SPDX SBOM for pushed image (release mode only)
+        if: ${{ steps.mode.outputs.push_image == 'true' }}
+        env:
+          IMAGE_DIGEST_REF: ${{ steps.image.outputs.ref }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mise exec -- syft scan "registry:${IMAGE_DIGEST_REF}" -o spdx-json=image.spdx.json
+
+      - name: Upload container image SPDX SBOM artifact
+        if: ${{ steps.mode.outputs.push_image == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-sbom-spdx
+          path: image.spdx.json
+          retention-days: 30
+
+  chart:
+    name: Package OCI Helm Chart (Push Only in Release Mode)
+    needs: binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write      # static; consumed ONLY by the gated helm/registry login + push steps
+      # NOTE: no id-token, no attestations.
+    outputs:
+      chart-ref: ${{ steps.params.outputs.ref }}
+      chart-digest: ${{ steps.push.outputs.digest }}
+      chart-version: ${{ steps.params.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from mise.toml (Helm, Syft)
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5.8.0
+        with:
+          version: "2026.12.19"
+          cache: true
+
+      - name: Resolve chart repo, version, and push mode
+        id: params
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUSH_CHART: ${{ inputs.push_chart }}
+          INPUT_CHART_VERSION: ${{ inputs.chart_version }}
+        run: |
+          set -euo pipefail
+          repo_lower="$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          push_chart="${INPUT_PUSH_CHART:-false}"
+          [ "${push_chart}" = "true" ] || push_chart="false"
+          if [ -n "${INPUT_CHART_VERSION:-}" ]; then
+            chart_version="${INPUT_CHART_VERSION}"
+          elif [ "${push_chart}" = "true" ]; then
+            tag="${INPUT_TAG:?tag required for release chart build}"
+            chart_version="${tag#v}"   # tolerates bare 0.0.1 AND v1.2.3
+          else
+            chart_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/Chart.yaml | head -n1)"
+          fi
+          if [[ ! "${chart_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: invalid chart version '${chart_version}'" >&2
+            exit 1
+          fi
+          {
+            printf 'repo=%s/%s/charts\n' "${REGISTRY}" "${repo_lower}"
+            printf 'ref=%s/%s/charts/karinokagi\n' "${REGISTRY}" "${repo_lower}"
+            printf 'version=%s\n' "${chart_version}"
+            printf 'push_chart=%s\n' "${push_chart}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Warn on chart/tag version drift (ADR 0014 release hygiene, non-fatal)
+        env:
+          PUSH_CHART: ${{ steps.params.outputs.push_chart }}
+          CHART_VERSION: ${{ steps.params.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${PUSH_CHART}" = "true" ]; then
+            chart_yaml_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/Chart.yaml | head -n1)"
+            if [ "${CHART_VERSION}" != "${chart_yaml_version}" ]; then
+              echo "::warning::chart version ${CHART_VERSION} differs from Chart.yaml version ${chart_yaml_version} — bump Chart.yaml in the release commit (ADR 0014 release hygiene)"
+            fi
+          fi
+
+      - name: Log in to GitHub Container Registry (Cosign & OCI)
+        if: ${{ steps.params.outputs.push_chart == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to GitHub Container Registry (Helm)
+        if: ${{ steps.params.outputs.push_chart == 'true' }}
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${GHCR_TOKEN}" | mise exec -- helm registry login "${REGISTRY}" \
+            --username "${GHCR_USERNAME}" \
+            --password-stdin
+
+      - name: Build chart dependencies, compose schema, lint, and package chart
+        env:
+          CHART_VERSION: ${{ steps.params.outputs.version }}
+        run: |
+          set -euo pipefail
+          mise run helm-lint
+          mkdir -p dist
+          mise exec -- helm package deploy/helm \
+            --version "${CHART_VERSION}" \
+            --app-version "${CHART_VERSION}" \
+            --destination dist
+          chart_tgz="dist/karinokagi-${CHART_VERSION}.tgz"
+          test -f "${chart_tgz}"
+          grep -qx "karinokagi/values.schema.json" <<< "$(tar -tzf "${chart_tgz}")"
+
+      - name: Generate SPDX SBOM for chart package
+        env:
+          CHART_TGZ: dist/karinokagi-${{ steps.params.outputs.version }}.tgz
+        run: |
+          set -euo pipefail
+          mise exec -- syft scan "file:${CHART_TGZ}" -o spdx-json=chart.spdx.json
+
+      - name: Push OCI Helm chart and capture immutable digest
+        if: ${{ steps.params.outputs.push_chart == 'true' }}
+        id: push
+        env:
+          CHART_REPO: ${{ steps.params.outputs.repo }}
+          CHART_VERSION: ${{ steps.params.outputs.version }}
+        run: |
+          set -euo pipefail
+          chart_tgz="dist/karinokagi-${CHART_VERSION}.tgz"
+          push_out="$(mise exec -- helm push "${chart_tgz}" "oci://${CHART_REPO}" 2>&1)"
+          printf '%s\n' "${push_out}"
+          digest="$(printf '%s\n' "${push_out}" | awk '/^Digest: / {print $2; exit}')"
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "error: failed to capture valid OCI chart digest from helm push output" >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "${digest}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Helm chart package and SPDX SBOM artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: helm-chart-package
+          path: |
+            dist/karinokagi-*.tgz
+            chart.spdx.json
+          retention-days: 14

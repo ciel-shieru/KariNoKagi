@@ -6,11 +6,11 @@ This guide gives developers and AI agents exact `mise` commands, safe recipes fo
 
 ## 1. `mise` Toolchain Cheat Sheet
 
-`mise.toml` is the **sole** toolchain manager for local development, CI (`.github/workflows/ci.yaml`), and releases (`.github/workflows/release.yaml`). Pinned versions: `go 1.27.5`, `golangci-lint 2.16.0`, `govulncheck 1.11.0`, `kind 0.33.0`, `kubectl 1.38.0`, `shellcheck 0.12.0`, `syft 1.58.0`, `cosign 3.1.7`, `helm 4.3.3`.
+`mise.toml` is the **sole** toolchain manager for local development, CI (`.github/workflows/ci.yaml` — reusable via `workflow_call`), the build abstraction (`.github/workflows/build.yaml`), and releases (`.github/workflows/release.yaml`, triggered only by `release: published`). Pinned versions: `go 1.27.5`, `golangci-lint 2.16.0`, `govulncheck 1.11.0`, `kind 0.33.0`, `kubectl 1.38.0`, `shellcheck 0.12.0`, `syft 1.58.0`, `cosign 3.1.7`, `helm 4.3.3`, `actionlint 1.7.12`.
 
 | Task / Command | What It Runs | Notes |
 | :--- | :--- | :--- |
-| `mise trust && mise install` | Installs all 9 pinned tools | One-time bootstrap on a fresh machine |
+| `mise trust && mise install` | Installs all 10 pinned tools | One-time bootstrap on a fresh machine |
 | `mise run verify` | `go mod verify` | Verifies module checksums against `go.sum` |
 | `mise exec -- go mod tidy -diff` | Checks `go.mod`/`go.sum` tidiness | Enforced in CI; fails if direct imports are marked `// indirect` |
 | `mise run helm-prepare` | Idempotent `helm dependency build` + `build-schema.sh` | Automatically invoked via `depends = ["helm-prepare"]` by `test` and `e2e` |
@@ -21,6 +21,7 @@ This guide gives developers and AI agents exact `mise` commands, safe recipes fo
 | `mise run test-hooks` | `shellcheck deploy/hooks/*.sh` + `bash deploy/hooks/test_hooks.sh` | Runs all 12 multi-harness hook test suites (incl. Node TypeScript stripping for OpenCode) |
 | `mise run build` | `CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/karinokagi ./cmd/karinokagi` | Reproducible static binary (`/bin/` is gitignored) |
 | `mise run e2e` | `CGO_ENABLED=1 go test -tags=e2e -race -shuffle=on -count=1 -timeout=20m -v ./test/e2e/...` | Runs all active-active E2E suites incl. the PQC TLS suites (`test/e2e/pqc_tls_test.go`) + `TestKindClusterE2E`/`TestKindProductionClusterE2E` (set `KIND_E2E=1` to require live `kind`) |
+| `mise run lint-workflows` | `actionlint .github/workflows/*.yaml` | Static analysis of all GitHub Actions workflows (ADR 0014); run after ANY workflow change |
 
 ### Targeted Single-Package / Single-Test Invocation
 
@@ -31,6 +32,20 @@ CGO_ENABLED=1 mise exec -- go test -race -shuffle=on -v ./internal/policy/...
 # Run one test function:
 CGO_ENABLED=1 mise exec -- go test -race -v -run TestHelmChartRenderingAndSecurityInvariants ./internal/admission/...
 ```
+
+### Build & Release Flow (ADR 0014)
+
+`.github/workflows/build.yaml` is the **single build abstraction** for every distributable artifact (deterministic multi-arch Go binaries + archives + SHA256SUMS + SPDX SBOMs, the multi-arch OCI image, and the OCI Helm chart). `.github/workflows/release.yaml` contains **zero build logic** — it only verifies, builds, signs, and publishes. Trigger matrix:
+
+| Trigger | Workflow path | Build tag | Side effects |
+| :--- | :--- | :--- | :--- |
+| Push to `main` | `build.yaml` (direct) | `main` | Build + artifact upload only — no registry writes, no signing |
+| Pull request | `build.yaml` (direct) | `pr-<N>` | Build + artifact upload only — no registry writes, no signing |
+| `release: published` | `release.yaml` → `ci.yaml` (verify) + `build.yaml` (`workflow_call`, `push_image`/`push_chart` = true) | Release tag (bare `0.0.1` or `v1.2.3`) | ghcr image + OCI chart push, keyless cosign sign/attest, `gh release upload --clobber` |
+
+- **Migration note:** cut releases with `gh release create` (or the `gh-release` skill) — the `published` event is the single release trigger. The old `push: tags: v*.*.*` + in-workflow `gh release create` model is retired: **a tag pushed without a GitHub Release no longer publishes anything.**
+- **Chart/tag version drift:** in release mode the chart version defaults to the tag minus `v`; a mismatch with `deploy/helm/Chart.yaml` emits a non-fatal `::warning::` — bump `Chart.yaml` in the release commit (ADR 0014 release hygiene).
+- **`e2e-kind.yaml` is deliberately OUTSIDE the abstraction:** its local `docker build -t karinokagi:e2e` is a single-arch, unpublished, unsigned test fixture for an ephemeral kind cluster — not a distributable artifact — and must never gain registry or release side effects.
 
 ---
 
