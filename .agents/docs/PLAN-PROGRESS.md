@@ -4,7 +4,7 @@
 **Agent Entrypoint:** [`AGENTS.md`](../../AGENTS.md) · **Deep Guides:** [`ARCHITECTURE-AND-FLOWS.md`](./ARCHITECTURE-AND-FLOWS.md) · [`SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`](./SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) · [`DEVELOPMENT-AND-TESTING-GUIDE.md`](./DEVELOPMENT-AND-TESTING-GUIDE.md)  
 **Source Plan:** [`PLAN.md`](./PLAN.md) (`karinokagi.jjgadgets.tech`, Go `1.27` via `mise.toml`)  
 **Engineering & Security Notes:** [`PLAN-COMMENTS.md`](./PLAN-COMMENTS.md)  
-**Architecture Decision Records:** [`adr/README.md`](./adr/README.md) (`0001`–`0014`)  
+**Architecture Decision Records:** [`adr/README.md`](./adr/README.md) (`0001`–`0015`)  
 **Per-Reviewer Records:** [`REVIEWER-FOUNDATION.md`](./REVIEWER-FOUNDATION.md) · [`REVIEWER-SEC.md`](./REVIEWER-SEC.md) · [`REVIEWER-CORE.md`](./REVIEWER-CORE.md) · [`REVIEWER-W3A.md`](./REVIEWER-W3A.md) · [`REVIEWER-FINAL.md`](./REVIEWER-FINAL.md) · [`REVIEWER-W4.md`](./REVIEWER-W4.md)
 
 ---
@@ -53,6 +53,7 @@
 | `cd224d9` | `docs(pqc): Step 4 documentation & upgrade notes (README PQC baseline, PLAN-PQC-PKI-MIGRATION.md, deep-guide/ADR-index updates)` | `impl-docs` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `001c8ae` | `docs(pqc): apply review follow-ups (Go 1.27.5 references, ledger SHA, harness comment)` | `fix-review` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `d8ae152` (+ fix `6537dfe`) | `ci(workflows): unify build abstraction & release-published signing per ADR 0014 (build.yaml new, release.yaml rewritten, ci.yaml workflow_call, actionlint gate, docs)` | `implementer` (ADR 0014) | **Approved — review signed off 1.0/6.0 (2026-12-30, round 2, zero required changes) + security audit CLEAN (F-1/I-4 fixed in `6537dfe`)** |
+| pending commit | `ci(workflows): push OCI artifacts under build tags in direct mode, fork-gated (ADR 0015)` | `implementer2` (ADR 0015) | Pending review |
 
 ---
 

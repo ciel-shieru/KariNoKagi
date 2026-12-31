@@ -20,3 +20,4 @@ This directory captures the core architectural and security decisions behind **K
 | [0012](./0012-layered-testing-and-production-faithful-kind-e2e.md) | Layered Testing & Production-Faithful `kind` E2E | Accepted | `mise.toml`, `internal/admission/vap_cel_test.go`, `deploy/hooks/test_hooks.sh`, `test/e2e/` |
 | [0013](./0013-post-quantum-split-pki-mldsa87-baseline.md) | Post-Quantum Split PKI — Isolated ML-DSA-87 Webhook & Peer 2-Tier Chains on a Kubernetes 1.38+ Baseline | Accepted | `deploy/helm/`, `internal/peer`, `cmd/karinokagi`, `mise.toml`, `go.mod` |
 | [0014](./0014-unified-build-abstraction-and-release-published-signing.md) | Unified `build.yaml` Build Abstraction & GitHub-Release-Driven Signing/Publishing | Accepted | `.github/workflows/`, `mise.toml` |
+| [0015](./0015-continuous-dev-artifact-push-build-tags.md) | Continuous Dev-Artifact Push Under Build Tags (Amends ADR 0014) | Accepted | `.github/workflows/` |

@@ -28,13 +28,12 @@ jobs:
       packages: write      # caller-side explicit grant: a called workflow's token scopes can
                            # only be DOWNGRADED from the caller, so the release-mode ghcr push
                            # steps in build.yaml need packages: write granted HERE (ADR 0014
-                           # trust model). build.yaml's direct push/PR mode stays inert: its
-                           # registry steps are if:-gated and fork-PR tokens are read-only.
+                           # trust model). Direct push/PR runs of build.yaml push only for
+                           # same-repo contexts (fork PRs gated off; their tokens are
+                           # read-only per GitHub docs) — ADR 0015.
     uses: ./.github/workflows/build.yaml
     with:
       tag: ${{ github.event.release.tag_name }}
-      push_image: true
-      push_chart: true
       # chart_version intentionally omitted: build.yaml derives ${tag#v} in release mode
 
   publish:
