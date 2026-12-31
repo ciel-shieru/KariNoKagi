@@ -53,7 +53,7 @@
 | `cd224d9` | `docs(pqc): Step 4 documentation & upgrade notes (README PQC baseline, PLAN-PQC-PKI-MIGRATION.md, deep-guide/ADR-index updates)` | `impl-docs` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `001c8ae` | `docs(pqc): apply review follow-ups (Go 1.27.5 references, ledger SHA, harness comment)` | `fix-review` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `d8ae152` (+ fix `6537dfe`) | `ci(workflows): unify build abstraction & release-published signing per ADR 0014 (build.yaml new, release.yaml rewritten, ci.yaml workflow_call, actionlint gate, docs)` | `implementer` (ADR 0014) | **Approved — review signed off 1.0/6.0 (2026-12-30, round 2, zero required changes) + security audit CLEAN (F-1/I-4 fixed in `6537dfe`)** |
-| pending commit | `ci(workflows): push OCI artifacts under build tags in direct mode, fork-gated (ADR 0015)` | `implementer2` (ADR 0015) | Pending review |
+| `d236417` | `ci(workflows): push OCI artifacts under build tags in direct mode, fork-gated (ADR 0015)` | `implementer2` (ADR 0015) | **Approved — review signed off 1.0/6.0 (2027-01-01, zero required changes) + security audit CLEAN (no fixes required)** |
 
 ---
 
