@@ -591,7 +591,12 @@ func (s *Server) routePromptTrustAllow(
 	nar *v1alpha1.NetworkAccessRequest,
 	caller *identity.VerifiedCaller,
 ) *mcp.CallToolResult {
-	if caller.PromptTrust != identity.PromptTrustMissing {
+	// Defense in depth: normalize through the SAME llm.EffectivePromptTrust
+	// boundary the item-mode aggregation above uses, so an unstamped
+	// (zero-value) trust level presents as Unverified when prompt evidence was
+	// delivered and as Missing otherwise. Production resolvers always stamp
+	// trust, so this never changes behavior for stamped callers.
+	if llm.EffectivePromptTrust(caller.PromptTrust, caller.UserPrompt) != attest.PromptTrustMissing {
 		return nil
 	}
 

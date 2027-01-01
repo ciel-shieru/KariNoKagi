@@ -1438,6 +1438,10 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 			K8sClient: k8sClient,
 			Resolver: &stubResolver{caller: &identity.VerifiedCaller{
 				Namespace: "agents", PodName: "agent-a", PodUID: testPodAUID, PodID: testPodAID, ServiceAccount: "agent-sa", SessionID: "s1",
+				// Production resolvers stamp request_network_access callers: a
+				// non-empty captured prompt stamps Unverified (attestor.go).
+				UserPrompt:  "synthetic allow-path prompt",
+				PromptTrust: identity.PromptTrustUnverified,
 			}},
 			Validator:          newTestValidator(t, cfg, k8sClient),
 			LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "allowed"}},
@@ -1486,6 +1490,10 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 			K8sClient: k8sClient,
 			Resolver: &stubResolver{caller: &identity.VerifiedCaller{
 				Namespace: "agents", PodName: "agent-a", PodUID: testPodAUID, PodID: testPodAID, ServiceAccount: "agent-sa", SessionID: "s1",
+				// Production resolvers stamp request_network_access callers: a
+				// non-empty captured prompt stamps Unverified (attestor.go).
+				UserPrompt:  "synthetic allow-path prompt",
+				PromptTrust: identity.PromptTrustUnverified,
 			}},
 			Validator:          newTestValidator(t, cfg, k8sClient),
 			LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "allowed"}},
@@ -1910,9 +1918,15 @@ func TestStatusUpdateFailureDeletesLeakedEmptyPhaseCR(t *testing.T) {
 			},
 		})
 		srv, err := NewServer(Dependencies{
-			Config:      cfg,
-			K8sClient:   k8sClient,
-			Resolver:    &stubResolver{caller: &identity.VerifiedCaller{Namespace: "agents", PodName: "agent-a", PodUID: testPodAUID, PodID: testPodAID, ServiceAccount: "agent-sa", SessionID: "s1"}},
+			Config:    cfg,
+			K8sClient: k8sClient,
+			Resolver: &stubResolver{caller: &identity.VerifiedCaller{
+				Namespace: "agents", PodName: "agent-a", PodUID: testPodAUID, PodID: testPodAID, ServiceAccount: "agent-sa", SessionID: "s1",
+				// Production resolvers stamp request_network_access callers: a
+				// non-empty captured prompt stamps Unverified (attestor.go).
+				UserPrompt:  "synthetic allow-path prompt",
+				PromptTrust: identity.PromptTrustUnverified,
+			}},
 			Validator:   newTestValidator(t, cfg, k8sClient),
 			LLMReviewer: &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "ok"}},
 			PromptStore: attest.NewPromptStore(),
@@ -2378,6 +2392,10 @@ func TestLLMAllowApprovesExactValidatedNAR(t *testing.T) {
 		K8sClient: k8sClient,
 		Resolver: &stubResolver{caller: &identity.VerifiedCaller{
 			Namespace: "agents", PodName: "agent-a", PodUID: testPodAUID, PodID: testPodAID, ServiceAccount: "agent-sa", SessionID: "sess-exact",
+			// Production resolvers stamp request_network_access callers: a
+			// non-empty captured prompt stamps Unverified (attestor.go).
+			UserPrompt:  "synthetic allow-path prompt",
+			PromptTrust: identity.PromptTrustUnverified,
 		}},
 		Validator:          newTestValidator(t, cfg, k8sClient),
 		LLMReviewer:        llmStub,
@@ -2507,6 +2525,10 @@ func TestLLMGrantExpiryClampTable(t *testing.T) {
 				K8sClient: k8sClient,
 				Resolver: &stubResolver{caller: &identity.VerifiedCaller{
 					Namespace: "agents", PodName: "agent-a", PodUID: testPodAUID, PodID: testPodAID, ServiceAccount: "agent-sa", SessionID: "s1",
+					// Production resolvers stamp request_network_access callers: a
+					// non-empty captured prompt stamps Unverified (attestor.go).
+					UserPrompt:  "synthetic allow-path prompt",
+					PromptTrust: identity.PromptTrustUnverified,
 				}},
 				Validator:          newTestValidator(t, cfg, k8sClient),
 				LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "ok"}},

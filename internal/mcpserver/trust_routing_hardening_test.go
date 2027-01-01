@@ -68,6 +68,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -419,6 +420,63 @@ func TestTrustRoutingMissingNeverAllows(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTrustRoutingZeroValueTrustNormalization pins the defense-in-depth
+// normalization in routePromptTrustAllow (hardening-wave review finding):
+// the Missing check goes through llm.EffectivePromptTrust — the SAME
+// normalization the item-mode aggregation uses — so an UNSTAMPED (zero-value)
+// trust level presents as Unverified when prompt evidence was delivered and
+// as Missing otherwise. Production resolvers always stamp trust, so stamped
+// callers are unaffected; this covers the hypothetical unstamped caller.
+func TestTrustRoutingZeroValueTrustNormalization(t *testing.T) {
+	t.Parallel()
+
+	cfg := trustRoutingLLMConfig(t, nil)
+	k8sClient, pendingCh := newPendingReviewSpyClient(t)
+	promptStore := attest.NewPromptStore()
+	srv := newTrustRoutingServer(t, cfg,
+		trustRoutingCaller("", ""),
+		llm.Decision{Action: llm.ActionAllow, Justification: "synthetic legacy allow"},
+		false, k8sClient, promptStore)
+
+	t.Run("zero-value trust with prompt evidence routes as Unverified", func(t *testing.T) {
+		nar := &v1alpha1.NetworkAccessRequest{ObjectMeta: metav1.ObjectMeta{
+			Name:      "nar-zero-trust-evidence",
+			Namespace: "agents",
+		}}
+		if res := srv.routePromptTrustAllow(t.Context(), &mcp.CallToolRequest{}, nar,
+			trustRoutingCaller("", trustRoutingPromptMarker)); res != nil {
+			t.Errorf("zero-value trust + delivered prompt evidence must pass the Missing check as Unverified, got a converted result")
+		}
+	})
+
+	t.Run("zero-value trust without prompt evidence fails closed as Missing", func(t *testing.T) {
+		nar := &v1alpha1.NetworkAccessRequest{ObjectMeta: metav1.ObjectMeta{
+			Name:      "nar-zero-trust-no-evidence",
+			Namespace: "agents",
+		}}
+		res := srv.routePromptTrustAllow(t.Context(), &mcp.CallToolRequest{}, nar,
+			trustRoutingCaller("", ""))
+		if res == nil {
+			t.Fatal("SECURITY VIOLATION: zero-value trust without prompt evidence passed the Missing check (would-be allow stood)")
+		}
+		// Escalation unavailable in this fixture: the conversion is a static deny.
+		var out RequestNetworkAccessResult
+		if err := json.Unmarshal([]byte(extractTextResult(t, res)), &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if out.Action != "deny" {
+			t.Errorf("action = %q, want static deny", out.Action)
+		}
+		if out.Justification != missingPromptProvenanceDenyMessage {
+			t.Errorf("justification = %q, want the static missing-provenance deny reason", out.Justification)
+		}
+		if uids := drainPendingAfter(pendingCh, 200*time.Millisecond); len(uids) != 0 {
+			t.Errorf("zero-value no-evidence trust created PendingReview: %v", uids)
+		}
+		assertNoApprovedNARs(t, k8sClient)
+	})
 }
 
 func fmtSprintEscalation(escalation bool) string {
