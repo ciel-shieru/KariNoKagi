@@ -2,7 +2,7 @@
 
 This directory captures the core architectural and security decisions behind **KariNoKagi** (`karinokagi.jjgadgets.tech`). Each ADR answers the **"why"** behind a design choice and is grounded in [`AGENTS.md`](../../../AGENTS.md), the deep agent guides ([`ARCHITECTURE-AND-FLOWS.md`](../ARCHITECTURE-AND-FLOWS.md), [`SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`](../SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md), [`DEVELOPMENT-AND-TESTING-GUIDE.md`](../DEVELOPMENT-AND-TESTING-GUIDE.md)), the implementation plan ([`PLAN.md`](../PLAN.md)), engineering/review logs ([`PLAN-COMMENTS.md`](../PLAN-COMMENTS.md)), per-reviewer records ([`REVIEWER-*.md`](../)), and the Go 1.27 / Helm codebase.
 
-> **Maintenance Rule:** Per [`AGENTS.md`](../../../AGENTS.md), every agent making an architectural or security design decision MUST document it in a new numbered ADR here (`0013-*.md`, …) and add it to the index below.
+> **Maintenance Rule:** Per [`AGENTS.md`](../../../AGENTS.md), every agent making an architectural or security design decision MUST document it in a new numbered ADR here (`0015-*.md`, …) and add it to the index below.
 
 | ADR | Title | Status | Primary Packages / Artifacts |
 | :--- | :--- | :--- | :--- |

@@ -20,6 +20,7 @@
 | **Wave 4** | `go mod tidy` promotion, `.agents/docs/` relocation & ADRs `0001`–`0007`, user-facing `README.md`, OCI Helm chart (`deploy/helm/` on `bjw-s-labs/common` `5.5.2`, removing Kustomize `deploy/base` & `deploy/crds`) + OCI `cosign` release | **Completed & Approved** | `reviewer-w4` (Neon High) | `726914b`, `45b9c74`, `1aac0e0`, `96bebce`, `17cbac9` |
 | **Wave 5** | Root `AGENTS.md`, deep agent guides (`ARCHITECTURE-AND-FLOWS.md`, `SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`, `DEVELOPMENT-AND-TESTING-GUIDE.md`), ADRs `0008`–`0012` (+ parallel Wave 5 CI/E2E enhancements) | **Pending Review** | `reviewer-w5` (Neon High) | pending review |
 | **PQC PKI Migration Wave** | ADR `0013` post-quantum split PKI; Helm chart split into isolated 2-tier ML-DSA-87 webhook (`:8443`) + peer (`:8444`) chains with K8s ≤ 1.37 webhook-only ECDSA P-521 override and cert-manager < v1.22 peer fallback (`PEER_TLS_REQUIRE_MLDASA87=false`); Go 1.27.5 CNSA 2.0 in-code enforcement on `:8444` (ML-KEM-1024/SecP384r1MLKEM1024 + ML-DSA-87 `VerifyConnection`); `internal/peer/tls_cnsa_test.go` + `test/e2e/pqc_tls_test.go` + hardened Helm invariants; kind K8s 1.38 E2E workflow with cert-manager `MLDSAPrivateKeys` gates; Step 4 documentation & upgrade notes ([`PLAN-PQC-PKI-MIGRATION.md`](./PLAN-PQC-PKI-MIGRATION.md)) | **Independently reviewed — signed off 1.0/6.0 (2026-12-30, zero required changes)** | independent reviewer (`REVIEWER-W4.md` §3) | `0c2f9d4`, `d7df8d4`, `7679eaf`, `8247dcd`, `cd224d9`, `001c8ae` |
+| **LLM Reviewer Hardening Wave** | Prompt-provenance trust levels + fail-closed reviewer escalation (ADR 0014); shared strict-JSON parser (`internal/jsonstrict`) at attest/JCS/MCP/decision boundaries; reviewer prompt rewrite (five evidence categories, ten injection-resistance rules, `<captured_user_prompt>` provenance line); server-derived per-permission item assessments + bounded deterministic aggregation (`BuildExpectedItems`/`AggregateDecision`/`MaxAssessedItems=128`); PromptStore purge-then-fail capacity; human-escalation availability guards (startup + runtime); per-harness prompt-capture hardening incl. OpenCode assistant-output fallback removal; privacy regression suite (PLAN §5.8 WP8) | **Tests + implementation committed on branch `dsh-6cc7f539-6a10`; Stage F docs/tests in progress** | orchestrator plan (Stages A–F) | `2ca9d08`, `355d67d`, `5407b7f`, `22ff4f9`, `71bbc72`, `d19365d`, `883c02c`, `8e132cf`, `5ee6707`, `8be73ff`, `46491f6`, `ba03d04` |
 
 ---
 
@@ -52,6 +53,18 @@
 | `8247dcd` | `test(e2e,ci): exercise ML-DSA-87 PQC PKI in e2e and kind K8s 1.38 workflow` | `impl-pqc` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `cd224d9` | `docs(pqc): Step 4 documentation & upgrade notes (README PQC baseline, PLAN-PQC-PKI-MIGRATION.md, deep-guide/ADR-index updates)` | `impl-docs` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `001c8ae` | `docs(pqc): apply review follow-ups (Go 1.27.5 references, ledger SHA, harness comment)` | `fix-review` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
+| `2ca9d08` | `docs(adr): add ADR 0014 prompt-provenance trust levels and fail-closed reviewer escalation` | plan-docs (ADR 0014) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `355d67d` | `test: add Stage B behavioral tests for attestation envelope, prompt store, and reviewer prompts` | impl-p12 predecessor (Stage B) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `5407b7f` | `test: add hardening-tagged contract tests for prompt trust and item-level assessments` | impl-p12 predecessor (Stage B) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `22ff4f9` | `test(hooks): add Stage B prompt-capture, staging-bound, and per-turn tests` | impl-p12 predecessor (Stage B) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `71bbc72` | `test(llm): add Stage C adversarial cases and opt-in pinned-model evaluation harness` | impl-p12 predecessor (Stage C) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `d19365d` | `feat(security): strict duplicate-free, case-exact JSON parsing at attest and decision boundaries` | impl (WP3) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `883c02c` | `feat(attest): fail PromptStore insertion on capacity instead of evicting live prompts` | impl (WP6) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `8e132cf` | `feat(config): require functioning human notifier for REVIEW_MODE=llm escalation` | impl (WP5) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `5ee6707` | `feat(identity): explicit prompt trust levels with fail-closed unverified provenance` | impl (WP1) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `8be73ff` | `feat(llm): rewrite reviewer evidence framing and add per-permission assessment schema` | impl (WP2/WP4) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `46491f6` | `feat(mcpserver): enforce item-level completeness and trust routing in LLM decisions` | impl (WP4 server side) | Hardening wave — branch `dsh-6cc7f539-6a10` |
+| `ba03d04` | `feat(hooks): harden per-harness prompt capture and local staging bounds` | impl (WP7) | Hardening wave — branch `dsh-6cc7f539-6a10` |
 
 ---
 
@@ -151,3 +164,21 @@
 | `mise run test-hooks` | **PASS** | `shellcheck` 0 warnings + 12/12 multi-harness hook tests PASS |
 | `mise run build` | **PASS** | Static `bin/karinokagi` built cleanly (`./bin/karinokagi --help` exit `0`; `/bin/` ignored; `git status -s` clean) |
 | `mise run e2e` (`-tags=e2e -race -shuffle=on`) | **PASS** | All 5 active-active/hook/guardrail/Discord/LLM E2E suites PASS (`51.625s`); `TestKindClusterE2E` skips cleanly under nested VM cgroup2 (fails hard if `KIND_E2E=1`); `docker ps -a` empty |
+
+---
+
+## 6. LLM Reviewer Hardening Wave Verification Gate Results (branch `dsh-6cc7f539-6a10`, base `ba03d04`)
+
+Gates run with `GOPATH=$PWD/.gopath GOCACHE=$PWD/.gocache GOLANGCI_LINT_CACHE=$PWD/.golangci-cache CGO_ENABLED=1` (mise-managed Go 1.27.5; `mise WARN` tracking lines ignored per environment note):
+
+| Gate Command | Status | Verified Result |
+| :--- | :--- | :--- |
+| `go build ./...` + `go vet` (changed packages) | **PASS** | clean (pre-test baseline and post-change) |
+| `go test -race -shuffle=on -count=1 ./...` (full suite) | **PASS** | all 16 packages green, INCLUDING the new privacy regression suites (`internal/mcpserver/privacy_regression_test.go`, `internal/review/llm/privacy_regression_test.go`, `internal/review/notifier/privacy_regression_test.go`, `internal/identity/privacy_ingress_bound_test.go`) |
+| `golangci-lint run ./...` (changed packages) | **PASS** | 0 issues |
+| `gofmt -l` (changed files) | **PASS** | clean (note: committed `internal/review/notifier/discord.go`/`matrix.go` carry pre-existing gofmt alignment deviations under Go 1.27.5 — untouched by this wave per scope) |
+| Privacy-suite marker-leak self-checks | **PASS** | each suite's sink assertions were verified to FAIL by temporarily injecting a marker leak into production code (slog attr, webhook payload, LLM error body, attest rejection message), then reverted — detection proven, tree restored |
+| Hook suites (`deploy/hooks/test_hooks.sh`) | **PASS (prior wave, re-confirmed)** | 25/25 suites (12 original + 13 Stage B part-2), shellcheck clean — not re-run in Stage F (hooks untouched) |
+| E2E (`go test -tags=e2e`) / kind E2E | not run in Stage F | no E2E files changed; kind gate requires cluster environment |
+
+Stage F deliverables (this wave): privacy regression tests (commit 1) + documentation/ADR-maintenance updates incl. WP8 re-verification results in `REVIEWER-CORE.md` §3.4 (commit 2).
