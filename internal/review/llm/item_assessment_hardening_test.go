@@ -1,5 +1,3 @@
-//go:build hardening
-
 package llm
 
 // =============================================================================
@@ -622,18 +620,18 @@ func TestParseStrictDecisionExtendedItemShape(t *testing.T) {
 	}{
 		{"unknown top-level key with items", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[%s],"extra":1}`, validItem)},
 		{"case-folded top-level Items key", fmt.Sprintf(`{"action":"allow","justification":"ok","Items":[%s]}`, validItem)},
-		{"duplicate item_id within assessment", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"a","item_id":"b","support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`)},
-		{"case-folded item fields", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"Item_ID":"cidr:1.1.1.1/32|443|TCP","Support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`)},
-		{"unknown item field", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"r","extra":true}]}`)},
+		{"duplicate item_id within assessment", `{"action":"allow","justification":"ok","items":[{"item_id":"a","item_id":"b","support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"case-folded item fields", `{"action":"allow","justification":"ok","items":[{"Item_ID":"cidr:1.1.1.1/32|443|TCP","Support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"unknown item field", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"r","extra":true}]}`},
 		{"unknown item field echoing marker", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"r","` + itemTestMarker + `":true}]}`)},
-		{"wrong support label capitalized", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"Necessary_Inference","purpose":"p","evidence":"","risk":"r"}]}`)},
-		{"wrong support label unknown", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"allowed","purpose":"p","evidence":"","risk":"r"}]}`)},
-		{"empty support label", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"","purpose":"p","evidence":"","risk":"r"}]}`)},
+		{"wrong support label capitalized", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"Necessary_Inference","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"wrong support label unknown", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"allowed","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"empty support label", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"","purpose":"p","evidence":"","risk":"r"}]}`},
 		{"oversized purpose", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"%s","evidence":"","risk":"r"}]}`, strings.Repeat("x", 201))},
 		{"oversized evidence", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"%s","risk":"r"}]}`, strings.Repeat("x", 201))},
 		{"oversized risk", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"%s"}]}`, strings.Repeat("x", 201))},
-		{"purpose wrong type", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":42,"evidence":"","risk":"r"}]}`)},
-		{"evidence wrong type", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":{},"risk":"r"}]}`)},
+		{"purpose wrong type", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":42,"evidence":"","risk":"r"}]}`},
+		{"evidence wrong type", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":{},"risk":"r"}]}`},
 		{"items not an array", `{"action":"allow","justification":"ok","items":{}}`},
 		{"items null", `{"action":"allow","justification":"ok","items":null}`},
 		{"items count over MaxAssessedItems", overCap(MaxAssessedItems + 1)},
