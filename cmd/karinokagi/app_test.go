@@ -1240,3 +1240,44 @@ func (m *fakeManager) AddReadyzCheck(name string, check healthz.Checker) error {
 }
 
 var _ = types.UID("")
+
+// PLAN.md Section 3.6 item 3 (Stage B) — startup composition-root contract:
+// REVIEW_MODE=llm exposes the three-action reviewer contract (allow/deny/
+// ask-human), so it MUST NOT start without an active human notifier; otherwise
+// ask-human escalation becomes a notification black hole (unnotified
+// PendingReview). [INTENDED-FAILURE]: today WireManager accepts llm mode with
+// no notifier at all.
+func TestWireManagerLLMModeRequiresHumanNotifier(t *testing.T) {
+	certDir := writeTestCertBundle(t)
+
+	t.Run("llm mode without any notifier is rejected", func(t *testing.T) {
+		cfg := validTestConfig(t, certDir)
+		cfg.ReviewMode = config.ReviewModeLLM
+		cfg.WebhookURL = ""
+		cfg.LLMBaseURL = "https://llm.internal/v1"
+		cfg.LLMModel = "gpt-5-mini"
+		if cfg.HasHumanNotifier() {
+			t.Fatalf("test setup: notifier unexpectedly configured")
+		}
+
+		mgr := newFakeManager(t)
+		err := WireManager(t.Context(), cfg, logging.NewLogger(io.Discard, slog.LevelError), mgr)
+		if err == nil {
+			t.Fatal("[INTENDED-FAILURE] WireManager accepted REVIEW_MODE=llm without any human notifier (ask-human escalation cannot reach a human)")
+		}
+	})
+
+	t.Run("llm mode with notifier wires cleanly (control)", func(t *testing.T) {
+		// [REGRESSION] control: with a configured notifier the llm composition
+		// root must keep working.
+		cfg := validTestConfig(t, certDir)
+		cfg.ReviewMode = config.ReviewModeLLM
+		cfg.LLMBaseURL = "https://llm.internal/v1"
+		cfg.LLMModel = "gpt-5-mini"
+
+		mgr := newFakeManager(t)
+		if err := WireManager(t.Context(), cfg, logging.NewLogger(io.Discard, slog.LevelError), mgr); err != nil {
+			t.Errorf("[REGRESSION] WireManager(llm, webhook notifier) error = %v", err)
+		}
+	})
+}
