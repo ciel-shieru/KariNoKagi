@@ -12,6 +12,10 @@
 #   - Stop (turn-end) & SessionEnd (session-end) shred/delete prompt file & call lifecycle endpoints
 #   - JSON injection / special character fidelity
 #   - Hermes Agent Python plugin & JSON config validation for all harnesses
+#   - Part 2 (test_hooks_part2.sh): PLAN Stage B §3.2 prompt-capture &
+#     per-turn correlation suites (regression + clearly-marked expected-fail)
+#   - Part 2 (test_hooks_part2.sh): PLAN Stage B §3.2 prompt-capture &
+#     per-turn correlation suites (regression + clearly-marked expected-fail)
 
 set -euo pipefail
 
@@ -456,5 +460,16 @@ for cfg in claude-code.settings.json qwen-code.settings.json codex.hooks.json de
 done
 grep -Fq "$EXPECTED_REGEX" "${SCRIPT_DIR}/opencode-plugin.ts" || fail "opencode-plugin.ts missing exact tool regex"
 pass "All 6 harness configs/plugins validated with exact PreToolUse regex"
+
+# 13. Part 2: PLAN Stage B §3.2 prompt-capture & per-turn correlation suites.
+# Sourced so the original suites above keep their harness style; part2 adds
+# regression suites (must pass) and clearly-marked expected-fail suites that
+# assert not-yet-implemented hardening behavior (see test_hooks_part2.sh).
+if [[ -f "${SCRIPT_DIR}/test_hooks_part2.sh" ]]; then
+  # shellcheck source=./test_hooks_part2.sh
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/test_hooks_part2.sh"
+  run_part2_suites
+fi
 
 printf '\nALL %d HOOK TESTS PASSED.\n' "$PASS"
