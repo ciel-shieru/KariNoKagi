@@ -21,3 +21,4 @@ This directory captures the core architectural and security decisions behind **K
 | [0013](./0013-post-quantum-split-pki-mldsa87-baseline.md) | Post-Quantum Split PKI — Isolated ML-DSA-87 Webhook & Peer 2-Tier Chains on a Kubernetes 1.38+ Baseline | Accepted | `deploy/helm/`, `internal/peer`, `cmd/karinokagi`, `mise.toml`, `go.mod` |
 | [0014](./0014-unified-build-abstraction-and-release-published-signing.md) | Unified `build.yaml` Build Abstraction & GitHub-Release-Driven Signing/Publishing | Accepted | `.github/workflows/`, `mise.toml` |
 | [0015](./0015-continuous-dev-artifact-push-build-tags.md) | Continuous Dev-Artifact Push Under Build Tags (Amends ADR 0014) | Accepted | `.github/workflows/` |
+| [0016](./0016-dev-chart-base-from-latest-release-tag.md) | Dev-Chart Base from Latest GitHub Release Tag (Amends ADR 0015) | Accepted | `.github/workflows/`, `deploy/helm/` |

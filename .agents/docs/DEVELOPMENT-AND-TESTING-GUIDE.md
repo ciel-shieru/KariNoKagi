@@ -33,18 +33,19 @@ CGO_ENABLED=1 mise exec -- go test -race -shuffle=on -v ./internal/policy/...
 CGO_ENABLED=1 mise exec -- go test -race -v -run TestHelmChartRenderingAndSecurityInvariants ./internal/admission/...
 ```
 
-### Build & Release Flow (ADRs 0014–0015)
+### Build & Release Flow (ADRs 0014–0016)
 
 `.github/workflows/build.yaml` is the **single build abstraction** for every distributable artifact (deterministic multi-arch Go binaries + archives + SHA256SUMS + SPDX SBOMs, the multi-arch OCI image, and the OCI Helm chart). `.github/workflows/release.yaml` contains **zero build logic** — it only verifies, builds, signs, and publishes. Trigger matrix:
 
 | Trigger | Workflow path | Build tag | Side effects |
 | :--- | :--- | :--- | :--- |
-| Push to `main` | `build.yaml` (direct) | `main` | ghcr image push `:main` + chart `<Chart.yaml ver>-main` floating prerelease (same-repo only) + artifact upload; **no signing** |
-| Pull request | `build.yaml` (direct) | `pr-<N>` | same-repo → image `:pr-N` + chart `<ver>-pr-N`; fork PRs → build + artifacts only (read-only token, fail-closed gate); **no signing** |
+| Push to `main` | `build.yaml` (direct) | `main` | ghcr image push `:main` + chart `<latest-release-tag>-main` floating prerelease — e.g. `0.0.1-main` while `0.0.1` is the latest GitHub release (ADR 0016) (same-repo only) + artifact upload; **no signing** |
+| Pull request | `build.yaml` (direct) | `pr-<N>` | same-repo → image `:pr-N` + chart `<latest-release-tag>-pr-N` (e.g. `0.0.1-pr-4`; ADR 0016); fork PRs → build + artifacts only (read-only token, fail-closed gate); **no signing** |
 | `release: published` | `release.yaml` → `ci.yaml` (verify) + `build.yaml` (`workflow_call`, caller passes `tag` only — the `push_image`/`push_chart` inputs were removed, ADR 0015) | Release tag (bare `0.0.1` or `v1.2.3`) | ghcr image semver tags + OCI chart push, keyless cosign sign/attest, `gh release upload --clobber` |
 
 - **Migration note:** cut releases with `gh release create` (or the `gh-release` skill) — the `published` event is the single release trigger. The old `push: tags: v*.*.*` + in-workflow `gh release create` model is retired: **a tag pushed without a GitHub Release no longer publishes anything.**
-- **Chart/tag version drift (release mode only):** in release mode the chart version defaults to the tag minus `v`; a mismatch with `deploy/helm/Chart.yaml` emits a non-fatal `::warning::` — bump `Chart.yaml` in the release commit (ADR 0014 release hygiene). Direct mode intentionally diverges from `Chart.yaml` via the floating prerelease suffix `<ver>-<build_tag>` — no warning (ADR 0015).
+- **Chart/tag version drift (release mode only):** in release mode the chart version defaults to the tag minus `v`; a mismatch with `deploy/helm/Chart.yaml` emits a non-fatal `::warning::` — bump `Chart.yaml` in the release commit (ADR 0014 release hygiene). Direct mode intentionally diverges from `Chart.yaml` — its floating prerelease base is the **latest GitHub release tag** (resolved at build time via `gh api repos/${REPOSITORY}/releases/latest`), not `Chart.yaml` (ADR 0016) — no warning.
+- **Dev-chart base rotation (ADR 0016):** the dev base rotates upward when a new stable release is cut — `/releases/latest` returns the most recent **non-prerelease, non-draft** release, so a newly cut prerelease never becomes the base; the degenerate no-release/non-semver-tag case falls back to the `Chart.yaml` version with a visible `::warning::` and never fails the build.
 - **Dev-tag artifacts are unsigned:** `main`/`pr-<N>` images and floating chart versions are produced by the signing-incapable `build.yaml` (zero `id-token`/`attestations` scopes, zero cosign steps) and must not be trusted for production; releases remain the verified path (ADR 0015).
 - **`e2e-kind.yaml` is deliberately OUTSIDE the abstraction:** its local `docker build -t karinokagi:e2e` is a single-arch, unpublished, unsigned test fixture for an ephemeral kind cluster — not a distributable artifact — and must never gain registry or release side effects.
 
