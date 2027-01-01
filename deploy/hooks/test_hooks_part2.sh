@@ -12,6 +12,10 @@
 #     implemented. They fail TODAY on purpose; each carries a comment naming
 #     the missing behavior. When the P11 work package implements it, the suite
 #     passes and the runner prints NOW-PASSING so the maintainer flips the flag.
+#     P11 (Stage E6 / WP7) implemented the four previously expected-fail
+#     suites (2 no-assistant-fallback, 4 turn cross-association, 6b empty
+#     prompt, 7 oversized prompt); their flags below are now 0 and they run
+#     as regression suites. The convention remains for future hardening.
 #   - Every suite asserts observable security behavior only: exit codes, staged
 #     file bytes/permissions, and network-call counts against the mock server.
 #     Synthetic markers only.
@@ -106,17 +110,18 @@ p2_suite_exact_field_capture() {
 }
 
 # ---------------------------------------------------------------------------
-# Suite 2 — PLAN 3.2.2 / 3.2.10: no assistant/tool-output fallback (EXPECTED
-# FAIL TODAY).
+# Suite 2 — PLAN 3.2.2 / 3.2.10: no assistant/tool-output fallback (P11 FIXED).
 #
-# MISSING BEHAVIOR (P11):
-#   (a) karinokagi-hook.sh prompt extraction (~:196) includes a `.message`
-#       fallback, so a payload whose only prompt-like field is assistant-ish
-#       `.message` is silently staged as the user prompt.
-#   (b) opencode-plugin.ts chat.message (~:60) falls back to
-#       output.message.text / parts text (assistant output fields) and stages
-#       "" silently when no human input field exists.
-# Both must fail closed instead of attesting assistant output.
+# IMPLEMENTED BEHAVIOR (P11):
+#   (a) karinokagi-hook.sh extracts ONLY the exact audited human field
+#       ("prompt") from UserPromptSubmit payloads; the assistant-ish `.message`
+#       and unproven `.input.prompt` fallbacks are removed, and an absent or
+#       non-string field exits 2 with nothing staged.
+#   (b) opencode-plugin.ts no longer falls back to output.message.text / parts
+#       text (assistant/author output fields in the supported plugin API) and
+#       never stages "" — it accepts only explicitly supplied human input
+#       fields and THROWS (fail closed) when none is present.
+# Both fail closed instead of attesting assistant output.
 # ---------------------------------------------------------------------------
 p2_suite_no_assistant_output_fallback() {
   # (a) Shared hook: payload whose only prompt-like field is `.message`.
@@ -147,11 +152,17 @@ const [pluginPath, promptDir] = process.argv.slice(2);
 const mod = await import(pathToFileURL(pluginPath).href);
 const plugin = await mod.KariNoKagiPlugin();
 
-// Case 1: ONLY assistant/output fields present -> must NOT stage that text.
+// Case 1: ONLY assistant/output fields present -> must fail closed (throw)
+// and must NOT stage that text (P11; strengthens the original no-staging
+// assertion with the fail-closed requirement).
 const p1 = path.join(promptDir, "p2_oc_assist.prompt");
-await plugin["chat.message"](
-  { sessionID: "p2_oc_assist" },
-  { message: { text: "ASSISTANT_OUTPUT_MARKER" }, parts: [{ type: "text", text: "PARTS_MARKER" }] },
+await assert.rejects(
+  () =>
+    plugin["chat.message"](
+      { sessionID: "p2_oc_assist" },
+      { message: { text: "ASSISTANT_OUTPUT_MARKER" }, parts: [{ type: "text", text: "PARTS_MARKER" }] },
+    ),
+  /karinokagi/,
 );
 if (fs.existsSync(p1)) {
   const body = fs.readFileSync(p1, "utf8");
@@ -162,9 +173,13 @@ if (fs.existsSync(p1)) {
 }
 fs.rmSync(p1, { force: true });
 
-// Case 2: no human field at all -> must not silently stage an empty prompt.
+// Case 2: no human field at all -> must fail closed (throw) and never
+// silently stage an empty prompt (P11).
 const p2f = path.join(promptDir, "p2_oc_empty.prompt");
-await plugin["chat.message"]({ sessionID: "p2_oc_empty" });
+await assert.rejects(
+  () => plugin["chat.message"]({ sessionID: "p2_oc_empty" }),
+  /karinokagi/,
+);
 assert.equal(
   fs.existsSync(p2f),
   false,
@@ -201,12 +216,18 @@ p2_suite_capture_before_tool() {
 }
 
 # ---------------------------------------------------------------------------
-# Suite 4 — PLAN 3.2.4: turn cross-association (EXPECTED FAIL TODAY).
+# Suite 4 — PLAN 3.2.4: turn cross-association (P11 FIXED).
 #
-# MISSING BEHAVIOR (P11): cmd_lifecycle shreds <session_id>.prompt keyed only
-# by session_id (~:306-324); there is no turn/turn-id scoping, so a delayed
-# Stop (turn-end) for an earlier turn erases a NEWER active turn's staged
-# prompt.
+# IMPLEMENTED BEHAVIOR (P11): prompt-submit stages a per-session staged-turn
+# marker <session_id>.turn (sequence counter, 0600). turn-end deletes the
+# staged prompt only while the counter is exactly 1; when a newer turn was
+# staged the counter decrements (each Stop ends one turn) but the possibly-
+# newer evidence is kept, so a delayed Stop for an earlier turn cannot erase
+# a newer active turn's prompt. session-end always purges all session
+# evidence. Stop payloads carry no turn identity in the Claude-family
+# harnesses, so this is a mitigation, not a cryptographic proof; the residual
+# same-UID check-then-use race is accepted under the PLAN 2.4 impossibility
+# boundary (documented in deploy/hooks/README.md).
 # ---------------------------------------------------------------------------
 p2_suite_turn_cross_association() {
   p2_reset_server
@@ -306,13 +327,15 @@ p2_suite_malformed_fail_closed() {
 }
 
 # ---------------------------------------------------------------------------
-# Suite 6b — PLAN 3.2.6 (empty prompt) (EXPECTED FAIL TODAY).
+# Suite 6b — PLAN 3.2.6 (empty prompt) (P11 FIXED).
 #
-# MISSING BEHAVIOR (P11): jq's `//` treats "" as present, so prompt-submit
-# (~:196) silently stages an empty file and exits 0; the empty prompt is later
-# transmitted as if it were human evidence. PLAN 3.1.5 also requires that
-# "field absent", "empty prompt" and "provenance unverified" never collapse
-# into one ambiguous state.
+# IMPLEMENTED BEHAVIOR (P11): prompt-submit now extracts the exact "prompt"
+# field without `//`-style present-treated-as-valid semantics and rejects
+# empty or whitespace-only prompts with exit 2 — nothing is staged and
+# nothing is transmitted. PLAN 3.1.5 requires that "field absent", "empty
+# prompt" and "provenance unverified" never collapse into one ambiguous
+# state: absent/non-string field and empty/whitespace content are now
+# distinct fail-closed paths.
 # ---------------------------------------------------------------------------
 p2_suite_empty_prompt_fail_closed() {
   local sid="p2_empty" pf="${PROMPT_DIR}/p2_empty.prompt"
@@ -326,12 +349,14 @@ p2_suite_empty_prompt_fail_closed() {
 }
 
 # ---------------------------------------------------------------------------
-# Suite 7 — PLAN 3.2.7: oversized prompt bound (EXPECTED FAIL TODAY).
+# Suite 7 — PLAN 3.2.7: oversized prompt bound (P11 FIXED).
 #
-# MISSING BEHAVIOR (P11): cmd_prompt_submit (~:181-210) has no size bound;
-# the server only caps at 64 KiB after transmission. A 128 KiB synthetic
-# prompt must be rejected AT STAGING with a non-zero exit, zero network calls,
-# and no leftover staged/temp file on the failure path.
+# IMPLEMENTED BEHAVIOR (P11): KARINOKAGI_MAX_PROMPT_BYTES (default 65536,
+# matching the server's maxUserPromptBytes) is enforced in cmd_prompt_submit
+# BEFORE the prompt becomes the staged file: an oversized prompt exits 2 with
+# zero network calls, no staged file, and no leftover temp file (the transient
+# 0600 temp file is removed by the EXIT trap). A 128 KiB synthetic prompt is
+# rejected at staging.
 # ---------------------------------------------------------------------------
 p2_suite_oversize_prompt() {
   p2_reset_server
@@ -534,13 +559,13 @@ p2_suite_missing_prompt_fail_closed_all_formats() {
 run_part2_suites() {
   printf '\n--- Part 2: PLAN Stage B §3.2 prompt-capture & per-turn correlation suites ---\n'
   p2_run_suite "exact-field capture per harness config" 0 "PLAN 3.2.1" p2_suite_exact_field_capture
-  p2_run_suite "no assistant/output fallback (hook .message + OpenCode chat.message)" 1 "PLAN 3.2.2/3.2.10" p2_suite_no_assistant_output_fallback
+  p2_run_suite "no assistant/output fallback (hook .message + OpenCode chat.message)" 0 "PLAN 3.2.2/3.2.10" p2_suite_no_assistant_output_fallback
   p2_run_suite "capture-before-tool with correct prompt attachment" 0 "PLAN 3.2.3" p2_suite_capture_before_tool
-  p2_run_suite "turn-end must not erase a newer active turn's prompt" 1 "PLAN 3.2.4" p2_suite_turn_cross_association
+  p2_run_suite "turn-end must not erase a newer active turn's prompt" 0 "PLAN 3.2.4" p2_suite_turn_cross_association
   p2_run_suite "same-turn concurrent requests keep same-turn association" 0 "PLAN 3.2.5" p2_suite_same_turn_concurrent
   p2_run_suite "malformed events fail closed across subcommands" 0 "PLAN 3.2.6" p2_suite_malformed_fail_closed
-  p2_run_suite "empty prompt fails closed (not silently staged)" 1 "PLAN 3.2.6/3.1.5" p2_suite_empty_prompt_fail_closed
-  p2_run_suite "oversized prompt rejected at staging before any network call" 1 "PLAN 3.2.7" p2_suite_oversize_prompt
+  p2_run_suite "empty prompt fails closed (not silently staged)" 0 "PLAN 3.2.6/3.1.5" p2_suite_empty_prompt_fail_closed
+  p2_run_suite "oversized prompt rejected at staging before any network call" 0 "PLAN 3.2.7" p2_suite_oversize_prompt
   p2_run_suite "symlink refusal on read/cleanup paths + staging hygiene" 0 "PLAN 3.2.8" p2_suite_symlink_race_extensions
   p2_run_suite "turn-end vs session-end scoping" 0 "PLAN 3.2.9" p2_suite_session_end_scope
   p2_run_suite "hook failure blocks the protected tool call (exit 2)" 0 "PLAN 3.2.11" p2_suite_hook_failure_blocks

@@ -2,13 +2,24 @@
 # Shared KariNoKagi out-of-band harness hook helper.
 #
 # Subcommands:
-#   prompt-submit   Stage user prompt locally to /tmp/karinokagi/<session_id>.prompt (0600, zero network).
+#   prompt-submit   Stage user prompt locally to <prompt_dir>/<session_id>.prompt (0600,
+#                   exact-field, size-bounded, zero network) plus a per-session staged-turn
+#                   marker <session_id>.turn used by turn-end correlation.
 #   pre-tool-use    Attest KariNoKagi MCP tool calls via POST /api/v1/attest (fail-closed).
-#   turn-end        Shred/remove prompt file and call POST /api/v1/lifecycle/turn-end.
-#   session-end     Shred/remove prompt file and call POST /api/v1/lifecycle/session-end.
+#   turn-end        Delete the staged prompt only when it is provably the LAST staged turn
+#                   for the session (a delayed Stop must not erase a newer turn's prompt),
+#                   then call POST /api/v1/lifecycle/turn-end.
+#   session-end     Purge ALL staged evidence for the session and call
+#                   POST /api/v1/lifecycle/session-end.
 #
 # Options:
 #   --format=<claude|qwen|codex|deepseek|raw>   Output format for pre-tool-use (default: claude).
+#
+# Deletion caveat: overwrite+unlink of staged prompts is best-effort removal,
+# NOT guaranteed secure erasure (shred semantics do not hold on SSD, copy-on-write,
+# overlay, or memory-backed filesystems). The real controls are minimal persistence,
+# 0700/0600 permissions, bounded lifetime, and RAM-only server-side storage; see
+# deploy/hooks/README.md.
 
 set -euo pipefail
 shopt -s inherit_errexit
@@ -24,6 +35,11 @@ KARINOKAGI_PROMPT_DIR="${KARINOKAGI_PROMPT_DIR:-/tmp/karinokagi}"
 KARINOKAGI_CONNECT_TIMEOUT="${KARINOKAGI_CONNECT_TIMEOUT:-5}"
 KARINOKAGI_MAX_TIME="${KARINOKAGI_MAX_TIME:-15}"
 KARINOKAGI_CACERT="${KARINOKAGI_CACERT:-}"
+
+# Prompt size bound enforced at staging (PLAN 3.2.7). Default matches the
+# server's maxUserPromptBytes (64 KiB) in internal/identity/attestor.go so an
+# oversized prompt is rejected BEFORE staging instead of being transmitted.
+KARINOKAGI_MAX_PROMPT_BYTES="${KARINOKAGI_MAX_PROMPT_BYTES:-65536}"
 
 # Exit code 2 explicitly blocks tool execution in Claude Code / Qwen Code / Codex.
 die() {
@@ -77,6 +93,50 @@ prompt_file_for() {
   local sid="$1"
   validate_session_id "$sid"
   printf '%s/%s.prompt' "${KARINOKAGI_PROMPT_DIR%/}" "$sid"
+}
+
+turn_marker_for() {
+  local sid="$1"
+  validate_session_id "$sid"
+  printf '%s/%s.turn' "${KARINOKAGI_PROMPT_DIR%/}" "$sid"
+}
+
+# Reads the per-session staged-turn counter (PLAN 3.2.4). Prints 0 when the
+# marker is absent; fails closed on symlinked, directory, or corrupt markers.
+read_pending_turns() {
+  local marker_file="$1"
+  local cur=""
+  if [[ ! -e "$marker_file" && ! -L "$marker_file" ]]; then
+    printf '0'
+    return 0
+  fi
+  if [[ -L "$marker_file" || -d "$marker_file" ]]; then
+    die "refusing to operate on symlinked or directory turn marker"
+  fi
+  cur="$(cat "$marker_file" 2>/dev/null || true)"
+  if [[ ! "$cur" =~ ^[0-9]+$ ]] || (( cur < 1 )); then
+    die "corrupt turn marker for session; refusing to continue"
+  fi
+  printf '%s' "$cur"
+}
+
+# Atomically writes the staged-turn counter (mktemp + rename inside the 0700
+# prompt directory; 0600).
+write_turn_marker() {
+  local marker_file="$1" pending="$2" tmp
+  tmp="$(mktemp "${KARINOKAGI_PROMPT_DIR%/}/.tmp.XXXXXX")" || die "failed to create turn marker temp file"
+  if ! printf '%s\n' "$pending" > "$tmp"; then
+    rm -f -- "$tmp"
+    die "failed to write turn marker"
+  fi
+  chmod 0600 -- "$tmp" || { rm -f -- "$tmp"; die "failed to set 0600 permissions on turn marker"; }
+  mv -f -- "$tmp" "$marker_file" || { rm -f -- "$tmp"; die "failed to stage turn marker"; }
+}
+
+validate_max_prompt_bytes() {
+  if [[ ! "$KARINOKAGI_MAX_PROMPT_BYTES" =~ ^[0-9]+$ ]] || (( KARINOKAGI_MAX_PROMPT_BYTES < 1 )); then
+    die "invalid KARINOKAGI_MAX_PROMPT_BYTES: ${KARINOKAGI_MAX_PROMPT_BYTES}"
+  fi
 }
 
 read_token() {
@@ -154,6 +214,10 @@ extract_session_id() {
   printf '%s' "$sid"
 }
 
+# Best-effort overwrite + unlink. NOTE: this does NOT guarantee secure deletion
+# on SSD, copy-on-write, overlay, or memory-backed filesystems (see header
+# caveat). The primary controls are minimal persistence, 0700/0600 permissions,
+# and bounded lifetime.
 shred_prompt_file() {
   local prompt_file="$1"
   if [[ -L "$prompt_file" || -d "$prompt_file" ]]; then
@@ -180,21 +244,62 @@ shred_prompt_file() {
 
 cmd_prompt_submit() {
   require_cmd jq
-  local payload sid prompt_file tmpfile
+  local payload sid prompt_file marker_file tmpfile pending size
+  validate_max_prompt_bytes
   payload="$(read_payload)" || exit 2
   sid="$(extract_session_id "$payload")" || exit 2
 
   ensure_prompt_dir
   prompt_file="$(prompt_file_for "$sid")" || exit 2
+  marker_file="$(turn_marker_for "$sid")" || exit 2
   if [[ -L "$prompt_file" || -d "$prompt_file" ]]; then
     die "refusing to write to symlinked or directory prompt path"
+  fi
+  if [[ -L "$marker_file" || -d "$marker_file" ]]; then
+    die "refusing to write to symlinked or directory turn marker path"
+  fi
+
+  # Per-session staged-turn counter (PLAN 3.2.4): turn-end erases the staged
+  # prompt only while this counter is exactly 1, so a delayed Stop for an
+  # earlier turn cannot erase a newer turn's evidence. Corrupt markers fail
+  # closed above (read_pending_turns).
+  pending="$(read_pending_turns "$marker_file")" || exit 2
+  if (( pending > 0 )); then
+    pending=$((pending + 1))
+  else
+    pending=1
   fi
 
   tmpfile="$(mktemp "${KARINOKAGI_PROMPT_DIR%/}/.tmp.XXXXXX")"
   trap 'rm -f -- "${tmpfile:-}"' EXIT
 
-  if ! jq -ej '(.prompt // .user_prompt // .message // .input.prompt // null) | if type == "string" then . else error("missing string prompt") end' <<< "$payload" > "$tmpfile" 2>/dev/null; then
+  # Audited per-harness mapping (PLAN 5.7): Claude-family UserPromptSubmit
+  # payloads carry the human prompt in the exact top-level "prompt" field
+  # (Claude Code documents it; Qwen Code / Codex / DeepSeek Harness wiring and
+  # the Hermes/OpenCode adapters feed the shared hook the same field). The
+  # former assistant-ish fallbacks (.message, .input.prompt, ...) are
+  # deliberately NOT consulted: attesting model output or stale message text
+  # as human intent is forbidden (PLAN 2.8 / 3.2.2 / 3.2.10). An absent or
+  # non-string field fails closed.
+  if ! jq -ej '.prompt | if type == "string" then . else error("missing string prompt") end' <<< "$payload" > "$tmpfile" 2>/dev/null; then
     die "missing or non-string user prompt in payload"
+  fi
+
+  # Size bound enforced BEFORE the file becomes the staged prompt (PLAN
+  # 3.2.7): nothing is staged, nothing is transmitted. The transient temp
+  # file is removed by the EXIT trap on this failure path.
+  size="$(wc -c < "$tmpfile" | tr -d '[:space:]')"
+  if [[ ! "$size" =~ ^[0-9]+$ ]]; then
+    die "failed to measure prompt size"
+  fi
+  if (( size > KARINOKAGI_MAX_PROMPT_BYTES )); then
+    die "prompt exceeds KARINOKAGI_MAX_PROMPT_BYTES=${KARINOKAGI_MAX_PROMPT_BYTES} (${size} bytes); rejected before staging, no network call"
+  fi
+
+  # Empty/whitespace-only prompts fail closed (PLAN 3.1.5 / 3.2.6): an empty
+  # or blank submission is never staged or transmitted as human evidence.
+  if [[ -z "$(tr -d '[:space:]' < "$tmpfile")" ]]; then
+    die "empty or whitespace-only user prompt rejected; nothing staged, no network call"
   fi
 
   chmod 0600 -- "$tmpfile" || die "failed to set 0600 permissions on prompt file"
@@ -207,6 +312,8 @@ cmd_prompt_submit() {
     mv -f -- "$tmpfile" "$prompt_file" || die "failed to stage prompt file"
   fi
   trap - EXIT
+
+  write_turn_marker "$marker_file" "$pending" || exit 2
 }
 
 cmd_pre_tool_use() {
@@ -308,15 +415,66 @@ cmd_lifecycle() {
   require_cmd jq
   require_cmd curl
 
-  local payload sid prompt_file req_body
+  local payload sid prompt_file marker_file pending req_body
   payload="$(read_payload)" || exit 2
   sid="$(extract_session_id "$payload")" || exit 2
 
-  # Always shred/remove any staged prompt before network cleanup so secrets never linger.
+  # Always remove staged evidence before network cleanup so secrets never
+  # linger even when the lifecycle endpoint fails. Removal is best-effort,
+  # not guaranteed secure erasure (see header caveat).
   if [[ -e "$KARINOKAGI_PROMPT_DIR" || -L "$KARINOKAGI_PROMPT_DIR" ]]; then
     ensure_prompt_dir
     prompt_file="$(prompt_file_for "$sid")" || exit 2
-    shred_prompt_file "$prompt_file"
+    marker_file="$(turn_marker_for "$sid")" || exit 2
+
+    if [[ "$endpoint" == "session-end" ]]; then
+      # Session end always purges ALL staged evidence for this session,
+      # regardless of the staged-turn counter (PLAN 3.2.9).
+      if [[ -L "$prompt_file" || -d "$prompt_file" ]]; then
+        die "refusing to operate on symlinked or directory prompt path"
+      fi
+      shred_prompt_file "$prompt_file"
+      if [[ -e "$marker_file" || -L "$marker_file" ]]; then
+        if [[ -L "$marker_file" || -d "$marker_file" ]]; then
+          die "refusing to operate on symlinked or directory turn marker"
+        fi
+        rm -f -- "$marker_file" || die "failed to remove turn marker"
+      fi
+    else
+      # turn-end (Stop): erase the staged prompt ONLY when it is provably the
+      # last staged turn for this session. A delayed Stop for an earlier turn
+      # must not erase a newer turn's prompt (PLAN 3.2.4). Each Stop still
+      # legitimately ends exactly one turn, so the counter decrements by one
+      # even when deletion is withheld; the residual same-UID check-then-use
+      # race is accepted under the PLAN 2.4 impossibility boundary (see
+      # deploy/hooks/README.md).
+      if [[ -L "$prompt_file" || -d "$prompt_file" ]]; then
+        die "refusing to operate on symlinked or directory prompt path"
+      fi
+      if [[ ! -e "$marker_file" && ! -L "$marker_file" ]]; then
+        # No marker: provenance of the staged prompt cannot be tied to this
+        # turn. Fail closed: leave the evidence in place; session-end or the
+        # next submit bounds its lifetime.
+        if [[ -f "$prompt_file" ]]; then
+          printf 'karinokagi-hook: WARNING: no turn marker for session %s; leaving staged prompt in place (session-end will purge it)\n' "$sid" >&2
+        fi
+      else
+        if [[ -L "$marker_file" || -d "$marker_file" ]]; then
+          die "refusing to operate on symlinked or directory turn marker"
+        fi
+        pending="$(read_pending_turns "$marker_file")" || exit 2
+        if (( pending > 1 )); then
+          # A newer turn was staged after this turn's prompt; this Stop may
+          # be delayed. Record that one turn ended but keep the possibly-
+          # newer evidence (PLAN 3.2.4).
+          write_turn_marker "$marker_file" "$((pending - 1))" || exit 2
+          printf 'karinokagi-hook: WARNING: newer turn staging detected for session %s; turn-end left the staged prompt in place\n' "$sid" >&2
+        else
+          shred_prompt_file "$prompt_file"
+          rm -f -- "$marker_file" || die "failed to remove turn marker"
+        fi
+      fi
+    fi
   fi
 
   req_body="$(jq -cn --arg session_id "$sid" '{session_id: $session_id}')" || die "failed to build lifecycle request JSON"

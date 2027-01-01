@@ -304,7 +304,11 @@ done
 [[ "$before" == "$(req_count)" ]] || fail "smuggled _attestation_id still attempted an HTTP request!"
 pass "PreToolUse fails closed (exit 2) on HTTP 403/500, empty attestation_id, unreachable server, missing token/prompt, dir path, and _attestation_id smuggling"
 
-# 9. Stop (turn-end) and SessionEnd (session-end) shred prompt and call lifecycle endpoints.
+# 9. Stop (turn-end) and SessionEnd (session-end) remove staged evidence and call lifecycle
+# endpoints. turn-end removes the staged prompt only when the staged-turn marker proves it is
+# the last staged turn for the session (P11: a delayed Stop must not erase a newer turn);
+# session-end always purges the session's evidence. Removal is best-effort, not guaranteed
+# secure erasure (see deploy/hooks/README.md).
 reset_state
 jq -n '{session_id: "sess_123"}' | "$HOOK" turn-end
 [[ ! -e "${PROMPT_DIR}/sess_123.prompt" ]] || fail "turn-end did not delete prompt file"
@@ -329,7 +333,7 @@ jq -n '{session_id: "sess_789"}' | "$HOOK" turn-end >/dev/null 2>&1 || rc=$?
 (( rc == 2 )) || fail "turn-end should fail closed on HTTP 500"
 [[ ! -e "${PROMPT_DIR}/sess_789.prompt" ]] || fail "turn-end left prompt file behind after HTTP 500"
 reset_state
-pass "Stop (turn-end) and SessionEnd (session-end) shred prompt unconditionally and call lifecycle APIs"
+pass "Stop (turn-end) removes the last staged turn's prompt (marker-gated) and SessionEnd always purges; lifecycle APIs called"
 
 # 10. Hermes Agent Python plugin integration test.
 PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR" "$PROMPT_DIR" "$SERVER_STATE" <<'PYEOF'

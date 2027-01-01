@@ -4,6 +4,18 @@
  * Delegates all prompt staging, attestation, and lifecycle revocation to the
  * shared karinokagi-hook.sh helper via execFileSync (no shell interpolation)
  * and fails closed on any error.
+ *
+ * Prompt provenance (PLAN 5.7 / ADR 0014): verified against the supported
+ * OpenCode plugin API (@opencode-ai/plugin v1.18.x, Hooks["chat.message"]):
+ * the documented hook input carries sessionID/agent/model/messageID/variant
+ * and NO prompt/text field, and the output's message is a UserMessage with no
+ * text field (message text lives in parts that mix human text with
+ * system-injected synthetic parts). No documented field is provably and
+ * exclusively human-authored, so this adapter accepts ONLY explicitly
+ * supplied human input fields (input.prompt / input.text) and throws
+ * fail-closed when none is present — it never stages assistant/output
+ * content and never stages "". See deploy/hooks/README.md for the
+ * verification record and source URLs.
  */
 
 import { execFileSync } from "node:child_process";
@@ -50,14 +62,23 @@ export interface OpenCodeHookContext {
 export const KariNoKagiPlugin = async () => ({
   "chat.message": async (
     input: OpenCodeHookContext & { text?: string; prompt?: string },
-    output?: { message?: { text?: string }; parts?: Array<{ type?: string; text?: string }> },
+    _output?: unknown,
   ) => {
     const sessionId = input.sessionID ?? input.session_id ?? "";
-    const partsText = output?.parts
-      ?.filter((p) => p.type === "text" && typeof p.text === "string")
-      .map((p) => p.text)
-      .join("\n");
-    const prompt = input.prompt ?? input.text ?? output?.message?.text ?? partsText ?? "";
+    // Only explicitly supplied human input fields may supply prompt evidence
+    // (PLAN 3.2.2/3.2.10, 5.7). The former fallbacks to output.message.text /
+    // output parts (model/assistant-authored fields in the supported plugin
+    // API) are removed: attesting assistant output as human intent is
+    // forbidden, and silently staging "" is equally forbidden. Absent human
+    // field => throw (fail closed; blocks the turn instead of attesting
+    // guessed content). Empty/oversized prompts are rejected by the shared
+    // hook (single source of staging policy).
+    const prompt = input.prompt ?? input.text;
+    if (typeof prompt !== "string") {
+      throw new Error(
+        "karinokagi chat.message: no human-authored prompt field in input; refusing to stage assistant/output content",
+      );
+    }
     runHook("prompt-submit", { session_id: sessionId, prompt });
   },
 
