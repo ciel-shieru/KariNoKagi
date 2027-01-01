@@ -253,12 +253,15 @@ func (a *OutOfBandHookAttestor) ResolveDirectToken(ctx context.Context, bearerTo
 		return nil, fmt.Errorf("%w: pod missing valid UUIDv4 %s label", ErrInvalidPodState, podIDKey)
 	}
 
+	// A direct bearer resolution carries no attestation and therefore no
+	// prompt evidence: Missing provenance (ADR 0014 §2).
 	return &VerifiedCaller{
 		Namespace:      ns,
 		PodName:        podName,
 		PodUID:         pod.UID,
 		PodID:          podID,
 		ServiceAccount: sa,
+		PromptTrust:    PromptTrustMissing,
 	}, nil
 }
 
@@ -397,6 +400,17 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Prompt-provenance trust stamping (ADR 0014 §2): a non-empty user_prompt
+	// on request_network_access is in-agent CAPTURED evidence and stamps
+	// Unverified; an absent or explicitly empty user_prompt carries no evidence
+	// and stamps Missing (never one ambiguous state for all three provenances).
+	// Nothing under the current topology may stamp Verified: TokenReview
+	// authenticates the caller, never the prompt body (PLAN.md §2.4).
+	promptTrust := attest.PromptTrustMissing
+	if normalizedTool == attest.ToolRequestNetworkAccess && req.UserPrompt != "" {
+		promptTrust = attest.PromptTrustUnverified
+	}
+
 	expiresAt := a.now().UTC().Add(a.cfg.AttestationTTL)
 	rec := attest.Record{
 		ID:                 attestID,
@@ -409,6 +423,7 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		ServiceAccount:     caller.ServiceAccount,
 		SessionID:          req.SessionID,
 		UserPrompt:         req.UserPrompt,
+		PromptTrust:        promptTrust,
 		ExpiresAt:          expiresAt,
 	}
 
@@ -489,6 +504,33 @@ func (a *OutOfBandHookAttestor) ResolveMCPCall(ctx context.Context, _ *http.Requ
 		return nil, fmt.Errorf("%w: unexpected user_prompt on non-request tool", attest.ErrInvalidInput)
 	}
 
+	// Prompt-provenance trust copying (ADR 0014 §2): the stamped trust level
+	// transfers verbatim onto the resolved caller together with the exact
+	// attested prompt bytes. Fail closed on absence or mismatch: an unstamped
+	// record (legacy peer replica or direct store insertion) normalizes to
+	// Missing, and trust/evidence consistency is enforced so a record can never
+	// carry prompt text without its provenance stamp or claim provenance
+	// without evidence.
+	trust := rec.PromptTrust
+	if trust == "" {
+		trust = PromptTrustMissing
+	}
+	switch trust {
+	case PromptTrustUnverified:
+		if rec.UserPrompt == "" {
+			return nil, fmt.Errorf("%w: attestation claims unverified prompt provenance without prompt evidence", attest.ErrInvalidInput)
+		}
+	case PromptTrustMissing:
+		if rec.UserPrompt != "" {
+			return nil, fmt.Errorf("%w: attestation carries prompt evidence without a provenance stamp", attest.ErrInvalidInput)
+		}
+	default:
+		// Includes the RESERVED PromptTrustVerified: no current-topology code
+		// path produces it, so a record claiming it is untrusted and fails
+		// closed rather than laundering a fabricated provenance claim.
+		return nil, fmt.Errorf("%w: attestation carries unsupported prompt provenance", attest.ErrInvalidInput)
+	}
+
 	return &VerifiedCaller{
 		Namespace:      rec.Namespace,
 		PodName:        rec.PodName,
@@ -497,6 +539,7 @@ func (a *OutOfBandHookAttestor) ResolveMCPCall(ctx context.Context, _ *http.Requ
 		ServiceAccount: rec.ServiceAccount,
 		SessionID:      rec.SessionID,
 		UserPrompt:     rec.UserPrompt,
+		PromptTrust:    trust,
 	}, nil
 }
 

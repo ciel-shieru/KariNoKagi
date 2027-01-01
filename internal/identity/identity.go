@@ -38,6 +38,11 @@ type VerifiedCaller struct {
 	ServiceAccount string
 	SessionID      string
 	UserPrompt     string // populated in RAM only for request_network_access; never persisted
+	// PromptTrust is the server-derived prompt-provenance trust level copied
+	// from the consumed attestation record (ADR 0014 §2). The trust level is
+	// not secret (only the prompt text is) and MAY be rendered by the redacting
+	// formatters below; UserPrompt stays redacted.
+	PromptTrust PromptTrust
 }
 
 // LogValue implements slog.LogValuer and strictly redacts UserPrompt so user
@@ -55,13 +60,15 @@ func (c VerifiedCaller) LogValue() slog.Value {
 		slog.String("service_account", c.ServiceAccount),
 		slog.String("session_id", c.SessionID),
 		slog.String("user_prompt", promptVal),
+		slog.String("prompt_trust", string(c.PromptTrust)),
 	)
 }
 
-// String implements fmt.Stringer with UserPrompt redacted.
+// String implements fmt.Stringer with UserPrompt redacted. The prompt
+// provenance trust level is not secret and MAY be rendered.
 func (c VerifiedCaller) String() string {
-	return fmt.Sprintf("VerifiedCaller{ns=%s pod=%s uid=%s podID=%s sa=%s session=%s userPrompt=%s}",
-		c.Namespace, c.PodName, c.PodUID, c.PodID, c.ServiceAccount, c.SessionID, logging.RedactedValue)
+	return fmt.Sprintf("VerifiedCaller{ns=%s pod=%s uid=%s podID=%s sa=%s session=%s userPrompt=%s promptTrust=%s}",
+		c.Namespace, c.PodName, c.PodUID, c.PodID, c.ServiceAccount, c.SessionID, logging.RedactedValue, c.PromptTrust)
 }
 
 // GoString implements fmt.GoStringer so %#v formatting never leaks UserPrompt.

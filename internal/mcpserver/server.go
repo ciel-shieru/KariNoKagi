@@ -67,6 +67,16 @@ const (
 	// never reflects prompts, notifier internals, or untrusted input (PLAN.md
 	// 3.6 item 7 / ADR 0014 §4).
 	humanEscalationUnavailableMessage = "request denied: human escalation unavailable"
+	// missingPromptProvenance* apply the deterministic server-side prompt-provenance
+	// trust rules (ADR 0014 §3; PLAN.md §5.1 WP1): Missing provenance is NEVER
+	// allow-routable. Static and non-sensitive: they never reflect prompts or
+	// untrusted input (AGENTS.md rules 1-2).
+	missingPromptProvenanceDenyMessage = "request denied: missing prompt provenance does not permit automatic allow"
+	// missingPromptProvenanceEscalationReason labels a Missing-trust conversion
+	// escalated through runHumanReview (its existing guards deny statically
+	// when escalation cannot reach a human or there is no prompt evidence to
+	// retain — no evidence-less PendingReview).
+	missingPromptProvenanceEscalationReason = "missing prompt provenance: automatic allow not permitted"
 )
 
 type httpRequestContextKey struct{}
@@ -455,11 +465,19 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 	switch s.cfg.ReviewMode {
 	case config.ReviewModeLLM:
 		decision := s.llmReviewer.Review(ctx, llm.ReviewInput{
-			NAR:        nar.DeepCopy(),
-			UserPrompt: caller.UserPrompt,
+			NAR:         nar.DeepCopy(),
+			UserPrompt:  caller.UserPrompt,
+			PromptTrust: caller.PromptTrust,
 		})
 		switch decision.Action {
 		case llm.ActionAllow:
+			// Global prompt-provenance trust routing (ADR 0014 §3; PLAN.md §5.1
+			// WP1). Stage P10's item-level aggregation slots into this same
+			// decision point once llm.Decision carries expected items; at the
+			// global level today only Missing provenance can veto an allow.
+			if converted := s.routePromptTrustAllow(ctx, req, nar, caller); converted != nil {
+				return converted, nil
+			}
 			return s.handleLLMAllow(ctx, nar, decision.Justification), nil
 		case llm.ActionDeny:
 			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, decision.Justification), nil
@@ -475,6 +493,56 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 	default:
 		return s.recordAndReturnDeny(ctx, nar, reviewerCodeValidator, "request denied: unsupported review mode"), nil
 	}
+}
+
+// routePromptTrustAllow applies the deterministic server-side prompt-provenance
+// trust rules to a would-be automatic allow (ADR 0014 §3; PLAN.md §5.1 WP1).
+// It returns nil when the allow stands, or the converted terminal result:
+//
+//   - Missing provenance is NEVER allowed. The would-be allow converts to
+//     human escalation: with no functioning notifier the request is denied
+//     statically; with escalation available the conversion routes through
+//     runHumanReview's existing fail-closed guards, which deny statically
+//     because Missing provenance carries no prompt evidence to retain — a
+//     Missing-trust request can never become an Approved NAR nor an
+//     evidence-less PendingReview.
+//   - Unverified provenance keeps automatic-allow semantics at this stage; the
+//     required item-level coercion (allow only if every expected item is
+//     necessary_inference; explicit prompt-citation support coerced to
+//     uncertain) lands with the Stage P10 item-assessment work package,
+//     aggregating into this same routing point.
+//   - Verified provenance is reserved for a future trusted-witness
+//     architecture; no current-topology path produces it (attestation records
+//     claiming it fail closed at resolution, see internal/identity).
+//
+// The LLM error-fallback path needs no conversion here:
+// cfg.EffectiveLLMErrorFallback() can only yield ask-human or deny, never
+// allow, so a fallback decision never reaches this function's allow branch.
+func (s *Server) routePromptTrustAllow(
+	ctx context.Context,
+	req *mcp.CallToolRequest,
+	nar *v1alpha1.NetworkAccessRequest,
+	caller *identity.VerifiedCaller,
+) *mcp.CallToolResult {
+	if caller.PromptTrust != identity.PromptTrustMissing {
+		return nil
+	}
+
+	s.logger.Warn("converting would-be allow: missing prompt provenance",
+		slog.String("namespace", nar.Namespace),
+		slog.String("request_name", nar.Name),
+	)
+
+	if !s.humanEscalationAvailable {
+		// Fail closed: a Missing-trust allow without a reachable human is a
+		// static deny, never an Approved NAR.
+		return s.recordAndReturnDeny(ctx, nar, reviewerLLM, missingPromptProvenanceDenyMessage)
+	}
+
+	// Escalate through the existing guarded path. Missing provenance carries no
+	// prompt evidence, so runHumanReview's guards deny statically instead of
+	// creating an evidence-less PendingReview.
+	return s.runHumanReview(ctx, req, nar, caller.UserPrompt, missingPromptProvenanceEscalationReason)
 }
 
 func (s *Server) handleLLMAllow(ctx context.Context, nar *v1alpha1.NetworkAccessRequest, justification string) *mcp.CallToolResult {

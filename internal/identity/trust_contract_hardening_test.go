@@ -1,13 +1,10 @@
-//go:build hardening
-
 package identity_test
 
 // =============================================================================
 // CONTRACT: Prompt-provenance trust metadata (PLAN.md §3.1 items 5-13, ADR 0014).
-// These tests are written against the PROPOSED Stage E production API (PLAN §1.1
-// permits tests against a proposed contract explained here). They carry the
-// 'hardening' build tag and MUST NOT compile until Stage E lands; the default
-// build stays green. Every [PROPOSED] symbol below does not exist yet.
+// These tests pin the Stage E WP1 production API (PLAN §1.1). The 'hardening'
+// build tag was removed when Stage E WP1 landed: they now run in the default
+// suite and the symbols they reference exist.
 //
 // Proposed production API under test:
 //

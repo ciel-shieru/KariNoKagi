@@ -1,12 +1,10 @@
-//go:build hardening
-
 package attest_test
 
 // =============================================================================
 // CONTRACT: PromptStore capacity fails closed; prompts stay RAM-only (PLAN.md
-// §3.7 items 5-6 and 9, ADR 0014 §5). Written against the PROPOSED Stage E
-// production API (PLAN §1.1); carries the 'hardening' build tag and MUST NOT
-// compile until Stage E lands. Every [PROPOSED] symbol below does not exist yet.
+// §3.7 items 5-6 and 9, ADR 0014 §5). Pins the Stage E production API
+// (PLAN §1.1); the 'hardening' build tag was removed when Stage E landed and
+// these tests now run in the default suite.
 //
 // Proposed production API under test:
 //

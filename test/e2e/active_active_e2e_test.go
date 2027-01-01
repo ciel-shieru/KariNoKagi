@@ -428,8 +428,8 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 		if pathSeen != "/v1/chat/completions" {
 			t.Errorf("expected /v1/chat/completions call, got %q", pathSeen)
 		}
-		if !strings.Contains(promptSeen, "<verified_user_prompt>") || !strings.Contains(promptSeen, userPrompt) {
-			t.Errorf("expected LLM input to carry delimiter-isolated <verified_user_prompt>")
+		if !strings.Contains(promptSeen, "<captured_user_prompt>") || !strings.Contains(promptSeen, userPrompt) {
+			t.Errorf("expected LLM input to carry delimiter-isolated <captured_user_prompt>")
 		}
 
 		var nar v1alpha1.NetworkAccessRequest
