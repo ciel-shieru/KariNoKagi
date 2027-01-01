@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       chart_version:
-        description: "Optional Helm chart version override; defaults to tag-minus-v in release mode, else <Chart.yaml version>-<build_tag> floating prerelease (ADR 0015)."
+        description: "Optional Helm chart version override; defaults to tag-minus-v in release mode, else <latest-release-tag>-<build_tag> floating prerelease (ADR 0016)."
         required: false
         type: string
         default: ""
@@ -279,6 +279,7 @@ jobs:
           INPUT_CHART_VERSION: ${{ inputs.chart_version }}
           RELEASE_MODE: ${{ needs.binaries.outputs.release_mode }}
           BUILD_TAG: ${{ needs.binaries.outputs.build_tag }}
+          GH_TOKEN: ${{ github.token }}   # gh api auth for releases/latest — chart job's contents: read suffices (ADR 0016)
         run: |
           set -euo pipefail
           repo_lower="$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
@@ -288,11 +289,25 @@ jobs:
             chart_version="${INPUT_TAG:?tag required for release chart build}"
             chart_version="${chart_version#v}"   # tolerates bare 0.0.1 AND v1.2.3
           else
-            # Direct mode: floating prerelease derived from the build tag
-            # (0.1.0-main, 0.1.0-pr-42) — valid SemVer 2 prerelease, re-pushed per
-            # commit, mirroring the floating image tag (ADR 0015).
-            chart_yaml_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/Chart.yaml | head -n1)"
-            chart_version="${chart_yaml_version}-${BUILD_TAG:?missing build tag}"
+            # Direct mode: floating prerelease derived from the build tag with the
+            # base = LATEST GITHUB RELEASE TAG (ADR 0016) — the chart lineage follows
+            # the real release lineage instead of Chart.yaml's development version.
+            # Normalize: strip a leading 'v' and any +buildmetadata (Docker-tag
+            # interop); degenerate cases (no release / non-semver tag) fall back to
+            # the Chart.yaml version with a visible ::warning:: — never fail the build.
+            latest_tag=""
+            if latest_tag="$(gh api "repos/${REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null)"; then
+              release_base="${latest_tag#v}"      # tolerates bare 0.0.1 AND v1.2.3
+              release_base="${release_base%%+*}"  # strip +buildmetadata (Docker-tag interop)
+            else
+              release_base=""
+            fi
+            if [[ ! "${release_base}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+              chart_yaml_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/Chart.yaml | head -n1)"
+              echo "::warning::no usable latest GitHub release tag (got '${latest_tag:-<none>}'); falling back to Chart.yaml version ${chart_yaml_version} as the dev chart base (ADR 0016)"
+              release_base="${chart_yaml_version}"
+            fi
+            chart_version="${release_base}-${BUILD_TAG:?missing build tag}"
           fi
           if [[ ! "${chart_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
             echo "error: invalid chart version '${chart_version}'" >&2
