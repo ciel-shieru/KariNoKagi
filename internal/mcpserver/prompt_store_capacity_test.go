@@ -56,6 +56,10 @@ func TestRunHumanReviewPutFailureFailsClosed(t *testing.T) {
 		Validator:   newTestValidator(t, cfg, k8sClient),
 		PromptStore: promptStore,
 		Revoker:     &fakeRevoker{k8sClient: k8sClient, now: time.Now},
+		// Escalation is available so the review reaches the PromptStore.Put
+		// capacity failure this test targets (WireManager guarantees a notifier
+		// in production for both review modes at startup).
+		HumanEscalationAvailable: true,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -127,6 +131,10 @@ func TestRunHumanReviewWithoutPromptEvidenceDeniesBeforeNARCreation(t *testing.T
 		Validator:   newTestValidator(t, cfg, k8sClient),
 		PromptStore: promptStore,
 		Revoker:     &fakeRevoker{k8sClient: k8sClient, now: time.Now},
+		// Escalation is available so this test isolates the missing-prompt-evidence
+		// deny path rather than the escalation-unavailable guard (WireManager
+		// guarantees a notifier in production for both review modes at startup).
+		HumanEscalationAvailable: true,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

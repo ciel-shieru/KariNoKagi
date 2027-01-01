@@ -636,6 +636,13 @@ func WireManager(ctx context.Context, cfg *config.Config, logger *slog.Logger, m
 	if cfg.ReviewMode == config.ReviewModeAlert && notif == nil {
 		return errors.New("REVIEW_MODE=alert requires at least one active human notification provider")
 	}
+	// REVIEW_MODE=llm exposes the three-action reviewer contract (allow/deny/
+	// ask-human): an ask-human that cannot reach a human is a notification black
+	// hole, so llm mode requires a successfully CONSTRUCTED notifier, not merely
+	// a configured notification string (PLAN.md 5.5, ADR 0014 §4, watch-out 16).
+	if cfg.ReviewMode == config.ReviewModeLLM && notif == nil {
+		return errors.New("REVIEW_MODE=llm requires at least one active human notification provider")
+	}
 
 	humanCoord.RegisterObserver(newDecisionObserver(peerClient, updater, observerTimeout, logger))
 
@@ -678,7 +685,11 @@ func WireManager(ctx context.Context, cfg *config.Config, logger *slog.Logger, m
 		PromptCleaner: peerClient,
 		Revoker:       lifecycleMgr,
 		Watcher:       narWatcher,
-		Logger:        logger,
+		// Escalation availability reflects actual notifier CONSTRUCTION success
+		// (notif != nil), so runHumanReview can fail closed before any NAR
+		// creation when no human notifier exists at runtime (ADR 0014 §4).
+		HumanEscalationAvailable: notif != nil,
+		Logger:                   logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init MCP server: %w", err)

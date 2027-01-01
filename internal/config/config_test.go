@@ -723,13 +723,19 @@ func TestLLMEscalationAvailabilityContract(t *testing.T) {
 
 	t.Run("llm error fallback ask-human without notifier degrades to deny", func(t *testing.T) {
 		// [REGRESSION]: EffectiveLLMErrorFallback must never promise an escalation
-		// path that cannot reach a human.
+		// path that cannot reach a human. P8 setup adaptation: Validate now
+		// rejects REVIEW_MODE=llm without a notifier at startup, so this case
+		// validates WITH a notifier and then clears WebhookURL to simulate the
+		// runtime condition (same pattern as the mcpserver P1 fails-closed tests).
+		// All assertions below are unchanged.
 		env := llmEnv()
 		env["LLM_ERROR_FALLBACK"] = "ask-human"
+		env["WEBHOOK_URL"] = "https://hooks.example.test/karinokagi"
 		cfg, err := LoadWithEnv(nil, env)
 		if err != nil {
 			t.Fatalf("LoadWithEnv error = %v", err)
 		}
+		cfg.WebhookURL = ""
 		if cfg.HasHumanNotifier() {
 			t.Fatalf("test setup: notifier unexpectedly configured")
 		}

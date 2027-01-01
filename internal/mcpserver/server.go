@@ -62,6 +62,11 @@ const (
 	// untrusted input (AGENTS.md rules 1-2).
 	humanReviewPromptEvidenceRequiredMessage = "request denied: human review requires prompt evidence"
 	humanReviewPromptStageFailedMessage      = "request denied: failed to stage review prompt for human review"
+	// humanEscalationUnavailableMessage denies any human escalation that cannot
+	// reach a human (no constructed notifier). Static and non-sensitive: it
+	// never reflects prompts, notifier internals, or untrusted input (PLAN.md
+	// 3.6 item 7 / ADR 0014 §4).
+	humanEscalationUnavailableMessage = "request denied: human escalation unavailable"
 )
 
 type httpRequestContextKey struct{}
@@ -93,6 +98,11 @@ type Dependencies struct {
 	PolicyApplyTimeout    time.Duration
 	ProgressInterval      time.Duration
 	WatchPollInterval     time.Duration
+	// HumanEscalationAvailable reports whether the composition root (WireManager)
+	// successfully CONSTRUCTED a human notification provider. When false, no
+	// ask-human escalation can reach a human, so runHumanReview denies with a
+	// static reason BEFORE any NAR creation (PLAN.md 3.6 item 7 / ADR 0014 §4).
+	HumanEscalationAvailable bool
 }
 
 // Server serves KariNoKagi's stateless Streamable-HTTP MCP tools and lifecycle
@@ -113,6 +123,10 @@ type Server struct {
 	maxLifecycleBodyBytes int64
 	policyApplyTimeout    time.Duration
 	progressInterval      time.Duration
+
+	// humanEscalationAvailable mirrors Dependencies.HumanEscalationAvailable:
+	// whether a human notification provider was constructed at wiring time.
+	humanEscalationAvailable bool
 
 	mcpServer         *mcp.Server
 	streamableHandler http.Handler
@@ -249,6 +263,8 @@ func NewServer(deps Dependencies) (*Server, error) {
 		maxLifecycleBodyBytes: maxLifecycle,
 		policyApplyTimeout:    policyTimeout,
 		progressInterval:      progressInterval,
+
+		humanEscalationAvailable: deps.HumanEscalationAvailable,
 	}
 
 	s.mcpServer = mcp.NewServer(
@@ -515,6 +531,21 @@ func (s *Server) runHumanReview(
 	userPrompt string,
 	llmEscalationReason string,
 ) *mcp.CallToolResult {
+	// FAIL CLOSED: ask-human that cannot reach a human is NEVER a PendingReview
+	// (PLAN.md 3.6 item 7 / ADR 0014 §4): when the composition root did not
+	// construct a human notification provider, deny statically BEFORE any NAR
+	// creation. This covers both the ordinary LLM ActionAskHuman path and the
+	// LLM_ERROR_FALLBACK=ask-human path; no PendingReview, no prompt in the
+	// result. (WireManager already rejects both review modes without a notifier
+	// at startup; this guard is the runtime fail-closed backstop.)
+	if !s.humanEscalationAvailable {
+		s.logger.Warn("denying human review: human escalation unavailable",
+			slog.String("namespace", nar.Namespace),
+			slog.String("request_name", nar.Name),
+		)
+		return denyToolResult(nar, humanEscalationUnavailableMessage)
+	}
+
 	// FAIL CLOSED: a human review without prompt evidence must NEVER become a
 	// PendingReview (PLAN.md 3.7 / ADR 0014 §5): deny statically BEFORE any
 	// NAR creation — no evidence-less human review can exist.
@@ -687,6 +718,13 @@ func (s *Server) recordAndReturnDeny(
 		}
 	}
 
+	return denyToolResult(nar, reason)
+}
+
+// denyToolResult builds the static terminal-deny tool result shared by the
+// LLM/code deny path (recordAndReturnDeny) and the escalation-unavailable
+// guard. The justification must always be a static, non-sensitive string.
+func denyToolResult(nar *v1alpha1.NetworkAccessRequest, reason string) *mcp.CallToolResult {
 	return toolJSONResult(RequestNetworkAccessResult{
 		RequestID:     nar.Name,
 		Action:        "deny",

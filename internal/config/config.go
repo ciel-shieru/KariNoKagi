@@ -589,6 +589,14 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.LLMModel) == "" {
 			errs = append(errs, errors.New("LLM_MODEL is required when REVIEW_MODE=llm"))
 		}
+		// REVIEW_MODE=llm exposes the three-action reviewer contract (allow/deny/
+		// ask-human), so ask-human escalation must be able to reach a human:
+		// require at least one configured human notification provider regardless
+		// of LLM_ERROR_FALLBACK (PLAN.md 2.6/3.6/5.5, ADR 0014 §4). Mirrors the
+		// REVIEW_MODE=alert composition-root check in cmd/karinokagi.
+		if !c.HasHumanNotifier() {
+			errs = append(errs, errors.New("REVIEW_MODE=llm requires at least one configured human notification provider"))
+		}
 	} else if c.LLMBaseURL != "" {
 		if err := validateHTTPURL("LLM_BASE_URL", c.LLMBaseURL); err != nil {
 			errs = append(errs, err)

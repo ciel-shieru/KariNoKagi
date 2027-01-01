@@ -341,6 +341,10 @@ func TestNewServerValidation(t *testing.T) {
 					c.ReviewMode = config.ReviewModeLLM
 					c.LLMBaseURL = "http://127.0.0.1:8000/v1"
 					c.LLMModel = "test-model"
+					// P8: REVIEW_MODE=llm requires a human notifier at Validate; this
+					// subtest targets the missing-LLMReviewer rejection, not notifier
+					// wiring, so satisfy the new contract.
+					c.WebhookURL = "https://hooks.example.test/karinokagi"
 				}),
 				K8sClient:   k8sClient,
 				Resolver:    res,
@@ -592,6 +596,7 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 			c.ValidityMode = config.ValidityModeTTL
 			c.MaxGrantTTL = 30 * time.Minute
 			c.DefaultGrantTTL = 10 * time.Minute
+			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
 
 		var createdName atomic.Value
@@ -712,6 +717,7 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 			c.ReviewMode = config.ReviewModeLLM
 			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
+			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
 		k8sClient := newTestFakeClient(t, interceptor.Funcs{})
 		srv, err := NewServer(Dependencies{
@@ -771,6 +777,7 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
 			c.ReviewTimeout = 3 * time.Second
+			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
 
 		promptStore := attest.NewPromptStore()
@@ -823,6 +830,10 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 			Logger:           logger,
 			Clock:            func() time.Time { return now },
 			ProgressInterval: 25 * time.Millisecond,
+			// P8: escalation availability mirrors WireManager's constructed-notifier
+			// wiring; this subtest exercises the successful ask-human flow, which
+			// requires an available escalation path.
+			HumanEscalationAvailable: true,
 		})
 		if err != nil {
 			t.Fatalf("NewServer: %v", err)
@@ -958,6 +969,10 @@ func TestAlertModePromptWipedOnCancelAndFailClosedWhenPolicyNeverApplied(t *test
 		Revoker:           &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
 		Clock:             func() time.Time { return now },
 		WatchPollInterval: 10 * time.Millisecond,
+		// P8: WireManager guarantees a constructed notifier for alert mode at
+		// startup; simulate that production guarantee so the review reaches
+		// runHumanReview's PendingReview path.
+		HumanEscalationAvailable: true,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -1415,6 +1430,7 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 			c.ReviewMode = config.ReviewModeLLM
 			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
+			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
 		k8sClient := newTestFakeClient(t, interceptor.Funcs{})
 		srv, err := NewServer(Dependencies{
@@ -1461,6 +1477,7 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 			c.ValidityMode = config.ValidityModeTurn
 			c.DefaultGrantTTL = 5 * time.Minute
 			c.MaxGrantTTL = 50 * time.Minute
+			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
 		k8sClient := newTestFakeClient(t, interceptor.Funcs{})
 		watcher := NewClientNARWatcher(k8sClient, WithPollInterval(10*time.Millisecond))
@@ -1556,6 +1573,10 @@ func TestAlertModeHumanDenialWipesPromptAndAllToolsFailClosedOnAuth(t *testing.T
 		Revoker:       &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
 		Watcher:       watcher,
 		Clock:         func() time.Time { return now },
+		// P8: WireManager guarantees a constructed notifier for alert mode at
+		// startup; simulate that production guarantee so the review reaches
+		// runHumanReview's PendingReview path.
+		HumanEscalationAvailable: true,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -1881,6 +1902,7 @@ func TestStatusUpdateFailureDeletesLeakedEmptyPhaseCR(t *testing.T) {
 			c.ReviewMode = config.ReviewModeLLM
 			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
+			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
 		k8sClient := newTestFakeClient(t, interceptor.Funcs{
 			SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
@@ -1943,6 +1965,10 @@ func TestStatusUpdateFailureDeletesLeakedEmptyPhaseCR(t *testing.T) {
 			PromptCleaner: cleaner,
 			Revoker:       &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
 			Clock:         func() time.Time { return now },
+			// P8: WireManager guarantees a constructed notifier for alert mode at
+			// startup; simulate that production guarantee so the review reaches
+			// runHumanReview's NAR-creation path.
+			HumanEscalationAvailable: true,
 		})
 		if err != nil {
 			t.Fatalf("NewServer: %v", err)
