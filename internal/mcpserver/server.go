@@ -56,6 +56,12 @@ const (
 
 	reviewerCodeValidator = "code-validator"
 	reviewerLLM           = "llm"
+
+	// Static fail-closed deny reasons for human review staging failures. These
+	// are fixed strings: they never reflect prompts, capacity internals, or any
+	// untrusted input (AGENTS.md rules 1-2).
+	humanReviewPromptEvidenceRequiredMessage = "request denied: human review requires prompt evidence"
+	humanReviewPromptStageFailedMessage      = "request denied: failed to stage review prompt for human review"
 )
 
 type httpRequestContextKey struct{}
@@ -509,6 +515,17 @@ func (s *Server) runHumanReview(
 	userPrompt string,
 	llmEscalationReason string,
 ) *mcp.CallToolResult {
+	// FAIL CLOSED: a human review without prompt evidence must NEVER become a
+	// PendingReview (PLAN.md 3.7 / ADR 0014 §5): deny statically BEFORE any
+	// NAR creation — no evidence-less human review can exist.
+	if userPrompt == "" {
+		s.logger.Warn("denying human review without prompt evidence",
+			slog.String("namespace", nar.Namespace),
+			slog.String("request_name", nar.Name),
+		)
+		return toolErrorResult(humanReviewPromptEvidenceRequiredMessage)
+	}
+
 	// RACE-FREE ORDERING:
 	// 1) Create CR with empty Status.Phase so leader reconciler does NOT fetch
 	//    user_prompt before nar.UID is assigned and stored in RAM.
@@ -532,8 +549,18 @@ func (s *Server) runHumanReview(
 		})
 	}
 	if nar.UID != "" {
-		if userPrompt != "" {
-			s.promptStore.Put(nar.UID, userPrompt, s.cfg.ReviewTimeout+time.Minute)
+		// FAIL CLOSED: if the prompt cannot be staged in RAM (typed capacity
+		// error after purge-then-fail, or invalid input), cleanly remove the
+		// untransitioned empty-phase NAR and deny statically. Never reach the
+		// PendingReview transition without the prompt evidence in RAM.
+		if err := s.promptStore.Put(nar.UID, userPrompt, s.cfg.ReviewTimeout+time.Minute); err != nil {
+			s.logger.Error("failed to stage user prompt for human review",
+				slog.String("namespace", nar.Namespace),
+				slog.String("request_name", nar.Name),
+				slog.String("error", err.Error()),
+			)
+			s.deleteLeakedNAR(nar)
+			return toolErrorResult(humanReviewPromptStageFailedMessage)
 		}
 		defer cleanupPromptOnce()
 	}

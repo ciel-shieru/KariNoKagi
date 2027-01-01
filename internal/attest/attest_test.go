@@ -545,7 +545,9 @@ func TestPromptStore(t *testing.T) {
 	}))
 
 	uid := types.UID("nar-uid-1")
-	ps.Put(uid, "Fetch Cilium docs", 5*time.Minute)
+	if err := ps.Put(uid, "Fetch Cilium docs", 5*time.Minute); err != nil {
+		t.Fatalf("Put = %v, want nil", err)
+	}
 
 	got, ok := ps.Get(uid)
 	if !ok || got != "Fetch Cilium docs" {
@@ -559,7 +561,9 @@ func TestPromptStore(t *testing.T) {
 	}
 
 	// Auto-expiry after TTL.
-	ps.Put(uid, "Ephemeral prompt", 10*time.Second)
+	if err := ps.Put(uid, "Ephemeral prompt", 10*time.Second); err != nil {
+		t.Fatalf("Put = %v, want nil", err)
+	}
 	mu.Lock()
 	cur = cur.Add(11 * time.Second)
 	mu.Unlock()
@@ -569,7 +573,9 @@ func TestPromptStore(t *testing.T) {
 
 	// Janitor purges expired prompts and exits cleanly on cancel.
 	jCtx, cancel := context.WithCancel(context.Background())
-	ps.Put(uid, "Janitor prompt", 5*time.Second)
+	if err := ps.Put(uid, "Janitor prompt", 5*time.Second); err != nil {
+		t.Fatalf("Put = %v, want nil", err)
+	}
 	ps.StartJanitor(jCtx, 5*time.Millisecond)
 	mu.Lock()
 	cur = cur.Add(10 * time.Second)
@@ -580,12 +586,16 @@ func TestPromptStore(t *testing.T) {
 		t.Fatal("expected janitor to purge expired prompt")
 	}
 
-	// Invalid UID or non-positive TTL ignored fail-closed.
-	ps.Put("", "bad", time.Minute)
+	// Invalid UID or non-positive TTL rejected fail-closed with typed errors.
+	if err := ps.Put("", "bad", time.Minute); !errors.Is(err, attest.ErrPromptStoreInvalidInput) {
+		t.Fatalf("Put with empty UID = %v, want ErrPromptStoreInvalidInput", err)
+	}
 	if _, ok := ps.Get(""); ok {
 		t.Fatal("empty UID must not be stored")
 	}
-	ps.Put(uid, "bad-ttl", 0)
+	if err := ps.Put(uid, "bad-ttl", 0); !errors.Is(err, attest.ErrPromptStoreInvalidInput) {
+		t.Fatalf("Put with zero TTL = %v, want ErrPromptStoreInvalidInput", err)
+	}
 	if _, ok := ps.Get(uid); ok {
 		t.Fatal("zero TTL must not be stored")
 	}

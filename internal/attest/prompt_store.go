@@ -2,10 +2,24 @@ package attest
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+)
+
+var (
+	// ErrPromptStoreCapacity is returned by Put when the store is already at
+	// its configured maximum after purging expired entries. A live prompt
+	// belongs to an in-flight PendingReview NAR, so capacity exhaustion MUST
+	// fail closed instead of evicting live evidence (PLAN.md 3.7, ADR 0014).
+	ErrPromptStoreCapacity = errors.New("prompt store at capacity")
+
+	// ErrPromptStoreInvalidInput is returned by Put for empty narUID, empty
+	// prompt, or non-positive ttl. Nothing is stored for these inputs
+	// (fail-closed rejection).
+	ErrPromptStoreInvalidInput = errors.New("prompt store invalid input")
 )
 
 type promptEntry struct {
@@ -81,11 +95,15 @@ func (s *PromptStore) StartJanitor(ctx context.Context, interval time.Duration) 
 	}()
 }
 
-// Put stores prompt in RAM for narUID until now+ttl. Empty narUID, empty
-// prompt, or non-positive ttl are ignored fail-closed.
-func (s *PromptStore) Put(narUID types.UID, prompt string, ttl time.Duration) {
+// Put stores prompt in RAM for narUID until now+ttl, returning a typed error
+// on fail-closed rejection. Empty narUID, empty prompt, or non-positive ttl
+// return ErrPromptStoreInvalidInput with nothing stored. At capacity the store
+// FIRST purges expired entries and THEN returns ErrPromptStoreCapacity without
+// storing anything: it NEVER evicts an unexpired entry, because a live prompt
+// belongs to an in-flight PendingReview NAR (PLAN.md 3.7, ADR 0014).
+func (s *PromptStore) Put(narUID types.UID, prompt string, ttl time.Duration) error {
 	if narUID == "" || prompt == "" || ttl <= 0 {
-		return
+		return ErrPromptStoreInvalidInput
 	}
 
 	s.mu.Lock()
@@ -95,24 +113,15 @@ func (s *PromptStore) Put(narUID types.UID, prompt string, ttl time.Duration) {
 	s.purgeExpiredLocked(now)
 
 	if _, exists := s.entries[narUID]; !exists && len(s.entries) >= s.maxEntries {
-		// Evict the entry expiring soonest to stay bounded.
-		var oldestUID types.UID
-		var oldestExp time.Time
-		for uid, e := range s.entries {
-			if oldestUID == "" || e.expiresAt.Before(oldestExp) {
-				oldestUID = uid
-				oldestExp = e.expiresAt
-			}
-		}
-		if oldestUID != "" {
-			delete(s.entries, oldestUID)
-		}
+		// Fail closed: never evict live evidence to admit a newcomer.
+		return ErrPromptStoreCapacity
 	}
 
 	s.entries[narUID] = promptEntry{
 		prompt:    prompt,
 		expiresAt: now.Add(ttl),
 	}
+	return nil
 }
 
 // Get returns the in-memory prompt for narUID if present and unexpired.

@@ -46,12 +46,12 @@ func TestPromptStoreCapacityPreservesLiveEvidence(t *testing.T) {
 		ps := attest.NewPromptStore(attest.WithPromptMaxEntries(3), attest.WithPromptClock(now))
 
 		// Distinct staggered expiries; store becomes exactly full (3/3).
-		ps.Put(types.UID("uid-soonest"), "PROMPT_A", 10*time.Minute)
-		ps.Put(types.UID("uid-middle"), "PROMPT_B", 20*time.Minute)
-		ps.Put(types.UID("uid-latest"), "PROMPT_C", 30*time.Minute)
+		_ = ps.Put(types.UID("uid-soonest"), "PROMPT_A", 10*time.Minute)
+		_ = ps.Put(types.UID("uid-middle"), "PROMPT_B", 20*time.Minute)
+		_ = ps.Put(types.UID("uid-latest"), "PROMPT_C", 30*time.Minute)
 
 		// One more prompt arrives while the store is at capacity.
-		ps.Put(types.UID("uid-newcomer"), "PROMPT_D", 5*time.Minute)
+		_ = ps.Put(types.UID("uid-newcomer"), "PROMPT_D", 5*time.Minute)
 
 		// The soonest-expiring LIVE prompt belongs to a PendingReview NAR and
 		// MUST remain retrievable; it must not be sacrificed for the newcomer.
@@ -72,12 +72,12 @@ func TestPromptStoreCapacityPreservesLiveEvidence(t *testing.T) {
 		now, _ := newCapacityTestClock(base)
 		ps := attest.NewPromptStore(attest.WithPromptMaxEntries(2), attest.WithPromptClock(now))
 
-		ps.Put(types.UID("uid-pending-1"), "PENDING_PROMPT_ONE", 15*time.Minute)
-		ps.Put(types.UID("uid-pending-2"), "PENDING_PROMPT_TWO", 25*time.Minute)
+		_ = ps.Put(types.UID("uid-pending-1"), "PENDING_PROMPT_ONE", 15*time.Minute)
+		_ = ps.Put(types.UID("uid-pending-2"), "PENDING_PROMPT_TWO", 25*time.Minute)
 
 		// Burst of newcomers must never displace pending review evidence.
 		for i := range 5 {
-			ps.Put(types.UID(fmt.Sprintf("uid-new-%d", i)), fmt.Sprintf("NEW_PROMPT_%d", i), 5*time.Minute)
+			_ = ps.Put(types.UID(fmt.Sprintf("uid-new-%d", i)), fmt.Sprintf("NEW_PROMPT_%d", i), 5*time.Minute)
 		}
 
 		for uid, want := range map[types.UID]string{
@@ -112,12 +112,12 @@ func TestPromptStoreExpiredCapacityReuse(t *testing.T) {
 	now, advance := newCapacityTestClock(base)
 	ps := attest.NewPromptStore(attest.WithPromptMaxEntries(2), attest.WithPromptClock(now))
 
-	ps.Put(types.UID("uid-old-1"), "OLD_PROMPT_1", 10*time.Second)
-	ps.Put(types.UID("uid-old-2"), "OLD_PROMPT_2", 10*time.Second)
+	_ = ps.Put(types.UID("uid-old-1"), "OLD_PROMPT_1", 10*time.Second)
+	_ = ps.Put(types.UID("uid-old-2"), "OLD_PROMPT_2", 10*time.Second)
 
 	// Both entries expire; capacity must become reusable without eviction loss.
 	advance(11 * time.Second)
-	ps.Put(types.UID("uid-fresh"), "FRESH_PROMPT", 10*time.Minute)
+	_ = ps.Put(types.UID("uid-fresh"), "FRESH_PROMPT", 10*time.Minute)
 
 	if got, ok := ps.Get(types.UID("uid-fresh")); !ok || got != "FRESH_PROMPT" {
 		t.Errorf("[REGRESSION] fresh prompt after expiry purge: Get=(%q,%v), want (FRESH_PROMPT,true)", got, ok)
@@ -145,7 +145,7 @@ func TestPromptStoreConcurrentCapacityNoEviction(t *testing.T) {
 	for i := range maxEntries {
 		uid := types.UID(fmt.Sprintf("uid-original-%d", i))
 		originals = append(originals, uid)
-		ps.Put(uid, fmt.Sprintf("ORIGINAL_PROMPT_%d", i), time.Hour)
+		_ = ps.Put(uid, fmt.Sprintf("ORIGINAL_PROMPT_%d", i), time.Hour)
 	}
 
 	// Hammer the full store with concurrent newcomers.
@@ -159,7 +159,7 @@ func TestPromptStoreConcurrentCapacityNoEviction(t *testing.T) {
 	for i := range workers {
 		go func(n int) {
 			defer wg.Done()
-			ps.Put(newcomers[n], fmt.Sprintf("RACER_PROMPT_%d", n), 30*time.Minute)
+			_ = ps.Put(newcomers[n], fmt.Sprintf("RACER_PROMPT_%d", n), 30*time.Minute)
 		}(i)
 	}
 	wg.Wait()
