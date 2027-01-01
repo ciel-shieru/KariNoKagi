@@ -4,21 +4,11 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: "Build tag: release tag name (e.g. 0.0.1 or v1.2.3). Ignored on direct push/PR triggers."
+        description: "Build tag: release tag name (e.g. 0.0.1 or v1.2.3). When non-empty (release mode), artifacts push under the release semver tags; direct push/PR runs have no tag input and push under the build tag (main / pr-<N>) instead (ADR 0015)."
         required: true
         type: string
-      push_image:
-        description: "Push multi-arch image to ghcr (release only)."
-        required: false
-        type: boolean
-        default: false
-      push_chart:
-        description: "Push OCI Helm chart to ghcr (release only)."
-        required: false
-        type: boolean
-        default: false
       chart_version:
-        description: "Optional Helm chart version override; defaults to tag-minus-'v' in release mode, else Chart.yaml version."
+        description: "Optional Helm chart version override; defaults to tag-minus-v in release mode, else <Chart.yaml version>-<build_tag> floating prerelease (ADR 0015)."
         required: false
         type: string
         default: ""
@@ -60,6 +50,8 @@ jobs:
       contents: read        # NOTHING else. No signing here — ever.
     outputs:
       build_tag: ${{ steps.params.outputs.build_tag }}
+      release_mode: ${{ steps.params.outputs.release_mode }}
+      push_allowed: ${{ steps.params.outputs.push_allowed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,9 +68,9 @@ jobs:
         id: params
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PUSH_IMAGE: ${{ inputs.push_image }}
-          INPUT_PUSH_CHART: ${{ inputs.push_chart }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPO_FULL_NAME: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ -n "${INPUT_TAG:-}" ]; then
@@ -88,25 +80,38 @@ jobs:
           else
             build_tag="${GITHUB_REF_NAME:?missing ref name}"
           fi
-          push_image="${INPUT_PUSH_IMAGE:-false}"
-          push_chart="${INPUT_PUSH_CHART:-false}"
-          [ "${push_image}" = "true" ] || push_image="false"
-          [ "${push_chart}" = "true" ] || push_chart="false"
-          if [ "${push_image}" = "true" ] || [ "${push_chart}" = "true" ]; then
+          # Release mode == reusable-workflow call that supplies a tag (release.yaml).
+          if [ -n "${INPUT_TAG:-}" ]; then
             release_mode="true"
           else
             release_mode="false"
+          fi
+          # Fail-closed: a release-context run with no tag input is a caller bug.
+          if [ "${GITHUB_EVENT_NAME}" = "release" ] && [ "${release_mode}" != "true" ]; then
+            echo "error: release-context run without a tag input" >&2
+            exit 1
           fi
           # Fail-closed: a release tag must look like semver (tolerates bare 0.0.1 and v1.2.3)
           if [ "${release_mode}" = "true" ] && [[ ! "${build_tag}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
             echo "error: release build tag '${build_tag}' is not semver (with or without leading 'v')" >&2
             exit 1
           fi
+          # Fork gate (fail-closed): pushes are allowed unless this run is a pull_request
+          # from a fork. A PR whose head repo no longer exists has an empty
+          # HEAD_REPO_FULL_NAME and never matches github.repository -> denied.
+          if [ "${release_mode}" = "true" ]; then
+            push_allowed="true"
+          elif [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            push_allowed="true"
+          elif [ -n "${HEAD_REPO_FULL_NAME:-}" ] && [ "${HEAD_REPO_FULL_NAME}" = "${REPOSITORY}" ]; then
+            push_allowed="true"
+          else
+            push_allowed="false"
+          fi
           {
             printf 'build_tag=%s\n' "${build_tag}"
-            printf 'push_image=%s\n' "${push_image}"
-            printf 'push_chart=%s\n' "${push_chart}"
             printf 'release_mode=%s\n' "${release_mode}"
+            printf 'push_allowed=%s\n' "${push_allowed}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Build deterministic multi-arch binaries and archives
@@ -144,7 +149,7 @@ jobs:
           retention-days: 14
 
   image:
-    name: Build Multi-Arch OCI Image (Push Only in Release Mode)
+    name: "Build Multi-Arch OCI Image (Push: build tag or release semver)"
     needs: binaries
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -168,16 +173,6 @@ jobs:
           version: "2026.12.19"
           cache: true
 
-      - name: Resolve release mode
-        id: mode
-        env:
-          INPUT_PUSH_IMAGE: ${{ inputs.push_image }}
-        run: |
-          set -euo pipefail
-          push_image="${INPUT_PUSH_IMAGE:-false}"
-          [ "${push_image}" = "true" ] || push_image="false"
-          printf 'push_image=%s\n' "${push_image}" >> "${GITHUB_OUTPUT}"
-
       - name: Normalize lowercase OCI image name
         id: image
         env:
@@ -197,7 +192,7 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
-        if: ${{ steps.mode.outputs.push_image == 'true' }}
+        if: ${{ needs.binaries.outputs.push_allowed == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -209,18 +204,24 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.image.outputs.ref }}
+          # ADR 0015: direct mode emits exactly the build tag (main/pr-N); release mode
+          # emits the semver set. github.ref inheritance verified: a workflow_call child
+          # inherits the caller's GITHUB_REF/GITHUB_SHA ("Same as the caller workflow" —
+          # docs.github.com events-that-trigger-workflows#workflow_call), so type=semver
+          # keys off refs/tags/<release tag> in release mode (release.yaml trigger).
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
+            type=semver,pattern={{version}},enable=${{ needs.binaries.outputs.release_mode == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.binaries.outputs.release_mode == 'true' }}
+            type=sha,prefix=sha-,enable=${{ needs.binaries.outputs.release_mode == 'true' }}
+            type=raw,value=${{ needs.binaries.outputs.build_tag }},enable=${{ needs.binaries.outputs.release_mode == 'false' }}
 
-      - name: Build multi-arch OCI image (push only in release mode)
+      - name: Build multi-arch OCI image (push gated by push_allowed)
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ steps.mode.outputs.push_image == 'true' }}
+          push: ${{ needs.binaries.outputs.push_allowed == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -228,8 +229,8 @@ jobs:
 
       # SBOM PLACEMENT (ADR 0014): generated HERE, in the job that owns the pushed
       # digest, shipped as an artifact; release.yaml only downloads and attests it.
-      - name: Generate SPDX SBOM for pushed image (release mode only)
-        if: ${{ steps.mode.outputs.push_image == 'true' }}
+      - name: Generate SPDX SBOM for pushed image
+        if: ${{ needs.binaries.outputs.push_allowed == 'true' }}
         env:
           IMAGE_DIGEST_REF: ${{ steps.image.outputs.ref }}@${{ steps.build.outputs.digest }}
         run: |
@@ -237,7 +238,7 @@ jobs:
           mise exec -- syft scan "registry:${IMAGE_DIGEST_REF}" -o spdx-json=image.spdx.json
 
       - name: Upload container image SPDX SBOM artifact
-        if: ${{ steps.mode.outputs.push_image == 'true' }}
+        if: ${{ needs.binaries.outputs.push_allowed == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-sbom-spdx
@@ -245,7 +246,7 @@ jobs:
           retention-days: 30
 
   chart:
-    name: Package OCI Helm Chart (Push Only in Release Mode)
+    name: Package OCI Helm Chart & Push (build-tag or release version)
     needs: binaries
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -269,26 +270,29 @@ jobs:
           version: "2026.12.19"
           cache: true
 
-      - name: Resolve chart repo, version, and push mode
+      - name: Resolve chart repo and version
         id: params
         env:
           REGISTRY: ${{ env.REGISTRY }}
           REPOSITORY: ${{ github.repository }}
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PUSH_CHART: ${{ inputs.push_chart }}
           INPUT_CHART_VERSION: ${{ inputs.chart_version }}
+          RELEASE_MODE: ${{ needs.binaries.outputs.release_mode }}
+          BUILD_TAG: ${{ needs.binaries.outputs.build_tag }}
         run: |
           set -euo pipefail
           repo_lower="$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          push_chart="${INPUT_PUSH_CHART:-false}"
-          [ "${push_chart}" = "true" ] || push_chart="false"
           if [ -n "${INPUT_CHART_VERSION:-}" ]; then
             chart_version="${INPUT_CHART_VERSION}"
-          elif [ "${push_chart}" = "true" ]; then
-            tag="${INPUT_TAG:?tag required for release chart build}"
-            chart_version="${tag#v}"   # tolerates bare 0.0.1 AND v1.2.3
+          elif [ "${RELEASE_MODE}" = "true" ]; then
+            chart_version="${INPUT_TAG:?tag required for release chart build}"
+            chart_version="${chart_version#v}"   # tolerates bare 0.0.1 AND v1.2.3
           else
-            chart_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/Chart.yaml | head -n1)"
+            # Direct mode: floating prerelease derived from the build tag
+            # (0.1.0-main, 0.1.0-pr-42) — valid SemVer 2 prerelease, re-pushed per
+            # commit, mirroring the floating image tag (ADR 0015).
+            chart_yaml_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/Chart.yaml | head -n1)"
+            chart_version="${chart_yaml_version}-${BUILD_TAG:?missing build tag}"
           fi
           if [[ ! "${chart_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
             echo "error: invalid chart version '${chart_version}'" >&2
@@ -298,16 +302,15 @@ jobs:
             printf 'repo=%s/%s/charts\n' "${REGISTRY}" "${repo_lower}"
             printf 'ref=%s/%s/charts/karinokagi\n' "${REGISTRY}" "${repo_lower}"
             printf 'version=%s\n' "${chart_version}"
-            printf 'push_chart=%s\n' "${push_chart}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Warn on chart/tag version drift (ADR 0014 release hygiene, non-fatal)
         env:
-          PUSH_CHART: ${{ steps.params.outputs.push_chart }}
+          RELEASE_MODE: ${{ needs.binaries.outputs.release_mode }}
           CHART_VERSION: ${{ steps.params.outputs.version }}
         run: |
           set -euo pipefail
-          if [ "${PUSH_CHART}" = "true" ]; then
+          if [ "${RELEASE_MODE}" = "true" ]; then
             chart_yaml_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/helm/Chart.yaml | head -n1)"
             if [ "${CHART_VERSION}" != "${chart_yaml_version}" ]; then
               echo "::warning::chart version ${CHART_VERSION} differs from Chart.yaml version ${chart_yaml_version} — bump Chart.yaml in the release commit (ADR 0014 release hygiene)"
@@ -315,7 +318,7 @@ jobs:
           fi
 
       - name: Log in to GitHub Container Registry (Cosign & OCI)
-        if: ${{ steps.params.outputs.push_chart == 'true' }}
+        if: ${{ needs.binaries.outputs.push_allowed == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -323,7 +326,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry (Helm)
-        if: ${{ steps.params.outputs.push_chart == 'true' }}
+        if: ${{ needs.binaries.outputs.push_allowed == 'true' }}
         env:
           REGISTRY: ${{ env.REGISTRY }}
           GHCR_USERNAME: ${{ github.actor }}
@@ -357,7 +360,7 @@ jobs:
           mise exec -- syft scan "file:${CHART_TGZ}" -o spdx-json=chart.spdx.json
 
       - name: Push OCI Helm chart and capture immutable digest
-        if: ${{ steps.params.outputs.push_chart == 'true' }}
+        if: ${{ needs.binaries.outputs.push_allowed == 'true' }}
         id: push
         env:
           CHART_REPO: ${{ steps.params.outputs.repo }}
