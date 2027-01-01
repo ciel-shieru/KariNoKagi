@@ -1,17 +1,22 @@
-//go:build hardening
-
 package mcpserver
 
 // =============================================================================
 // CONTRACT: Human-escalation availability + prompt-trust routing (PLAN.md
 // §3.6 items 5-7, §3.7 items 5-6, ADR 0014 §§3-5). Written against the
-// PROPOSED Stage E production API (PLAN §1.1); carries the 'hardening' build
-// tag and MUST NOT compile until Stage E lands. Every [PROPOSED] symbol below
-// does not exist yet.
+// proposed Stage E production API (PLAN §1.1) and LANDED by Stage E5b
+// (Phase P10b): every symbol below now exists in production code —
+// Dependencies.HumanEscalationAvailable guards runHumanReview before any NAR
+// creation, and the mcpserver decision point derives the expected item set
+// with llm.BuildExpectedItems and applies llm.AggregateDecision + server-side
+// escalation mapping to every item-mode decision. Security assertions are the
+// pinned contract; the only mechanical change is the evidence-based
+// observation fix documented inline in TestTrustRoutingUnverified (a channel
+// receive is destructive, so the original post-observation drain could never
+// re-observe the single transition).
 //
-// Proposed production API under test:
+// Production API under test:
 //
-//   mcpserver.Dependencies gains:  HumanEscalationAvailable bool  [PROPOSED]
+//   mcpserver.Dependencies gains:  HumanEscalationAvailable bool
 //     Wired by WireManager (cmd/karinokagi/app.go) from whether the human
 //     notifier was CONSTRUCTED successfully (not merely whether a config field
 //     is non-empty). runHumanReview's entry checks it and denies with a
@@ -507,11 +512,24 @@ func TestTrustRoutingUnverified(t *testing.T) {
 			defer cleanup()
 
 			callCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			// OBSERVATION FIX (Stage E5b, evidence-based per watch-out 23): the
+			// observer goroutine below consumes the ONLY PendingReview transition
+			// from pendingCh (a channel receive is destructive), so the original
+			// post-CallTool drainPendingAfter >= 1 assertion was unsatisfiable by
+			// ANY server that creates exactly one PendingReview — the same pattern
+			// TestAskHumanWithEscalationCreatesPendingReviewAndStoresPrompt
+			// resolves by asserting through a signal channel. The security
+			// contract is unchanged: the coerced uncertain item MUST escalate to
+			// exactly one PendingReview when escalation is available; the observer
+			// still proves that transition and still cancels the wait. If the
+			// server regresses to a non-escalating outcome, observedUID stays
+			// empty and the assertion below still fails.
+			observedUID := make(chan types.UID, 1)
 			if escalation {
 				// Coerced ask-human: observe PendingReview then cancel the wait.
 				go func() {
 					uid := <-pendingCh
-					_ = uid
+					observedUID <- uid
 					cancel()
 				}()
 			}
@@ -521,8 +539,12 @@ func TestTrustRoutingUnverified(t *testing.T) {
 			_ = callErr
 
 			if escalation {
-				uids := drainPendingAfter(pendingCh, 200*time.Millisecond)
-				if len(uids) == 0 {
+				select {
+				case uid := <-observedUID:
+					if uid == "" {
+						t.Error("coerced uncertain item did not escalate to PendingReview with escalation available")
+					}
+				case <-time.After(500 * time.Millisecond):
 					t.Error("coerced uncertain item did not escalate to PendingReview with escalation available")
 				}
 			} else {

@@ -487,6 +487,17 @@ func effectivePromptTrust(trust attest.PromptTrust, promptDelivered bool) attest
 	}
 }
 
+// EffectivePromptTrust exposes the Review boundary's prompt-provenance trust
+// normalization so the mcpserver decision point applies IDENTICAL trust
+// routing to a reviewer decision (Stage P10b; ADR 0014 §3): a zero/unknown
+// level presents as Unverified when prompt evidence was delivered and
+// Missing otherwise; a stamped level is never upgraded. The prompt is used
+// only for the delivered-evidence bound (the same bounded sanitized form the
+// Review boundary integrity-checks); it is never logged or stored here.
+func EffectivePromptTrust(trust attest.PromptTrust, userPrompt string) attest.PromptTrust {
+	return effectivePromptTrust(trust, sanitizedPromptEvidence(userPrompt) != "")
+}
+
 // evidenceExcerptsIntact verifies every item evidence excerpt against the
 // EXACT sanitized prompt string the model received (sanitizedPromptEvidence):
 // no prompt delivered => any evidence is fabricated (fail closed); Missing
