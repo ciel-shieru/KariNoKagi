@@ -39,6 +39,24 @@ const (
 
 	decisionSchemaName = "network_access_decision"
 
+	// minJustificationEchoRunes is the verbatim-containment threshold for the
+	// justification echo-channel check (P13 security follow-up; SECURITY-MODEL
+	// §3 "Constrained Model-Output Channel"; REVIEWER-CORE §3.5). A sanitized
+	// model justification that contains any run of at least this many runes
+	// appearing VERBATIM in the exact delivered prompt evidence is withheld.
+	// 40 runes is long enough that ordinary prose overlap between a
+	// justification and the prompt is implausible (a chance 40-rune verbatim
+	// match in honest reasoning is effectively impossible), yet short enough
+	// to catch echo excerpts a compromised or prompt-injected endpoint sends
+	// to re-persist prompt text into CRs/notifiers.
+	minJustificationEchoRunes = 40
+
+	// withheldJustificationReason is the STATIC replacement written in place
+	// of a withheld model justification. It never carries prompt content and
+	// is safe to persist to Status.DecisionReason / Status.LLMEscalationReason
+	// and notifier payloads.
+	withheldJustificationReason = "justification withheld: contained verbatim captured-prompt content"
+
 	// defaultSecurityPosture is the fallback operator posture when none is
 	// configured (PLAN 5.2 / planner §3.5): least-privilege; deny exfiltration
 	// and broad wildcards; escalate ONLY on material uncertainty or explicit
@@ -213,6 +231,58 @@ func (r *Reviewer) Review(ctx context.Context, input ReviewInput) Decision {
 		return r.failClosed(err, input.NAR.Name)
 	}
 
+	// P13 security fix — justification echo channel (the Review boundary is
+	// the single choke point: EVERY Decision any consumer sees passes through
+	// here, in both Chat Completions and Responses API modes, and the
+	// failClosed/over-cap fallback justifications are static server strings
+	// that carry no model-authored text and need no check).
+	//
+	// A compromised or prompt-injected Reviewer endpoint already holds the
+	// captured prompt (it is delivered for review); without this check it
+	// could ECHO prompt material back through the ≤2000-rune justification,
+	// re-persisting it into Status.DecisionReason / Status.LLMEscalationReason
+	// (CR/etcd) and forwarding it to notifier channels — violating the
+	// zero-prompt-in-CRD/alerts invariant (AGENTS.md rule 2; PLAN §5.8).
+	//
+	// Cross-check the sanitized justification against the EXACT delivered
+	// prompt evidence string (the same bounded sanitized string the item-
+	// evidence integrity check uses, so the comparison surface is identical
+	// to what the model actually received). On significant verbatim
+	// containment the justification is WITHHELD (stripped) and replaced with
+	// a static message; no prompt content is ever reflected, and the withheld
+	// text is never logged (only a static Warn with the request name).
+	//
+	// Design choice — STRIP/withhold rather than deny: the decision itself is
+	// validated independently of the prose (item assessments, deterministic
+	// aggregation, trust routing, and the pre-review validation pipeline all
+	// still apply), so withholding prose does not weaken authorization.
+	// Denying on mere quotation would risk false denials when a task
+	// legitimately references the prompt (e.g. a justification quoting the
+	// user's own request), so containment only ever removes the free-text
+	// channel, never the decision.
+	//
+	// Decision.Justification is the ONLY model-authored free-text field that
+	// reaches persistence/notification sinks (mcpserver writes it to
+	// Status.DecisionReason / Status.LLMEscalationReason and the allow tool
+	// result; notifiers render it). The item Purpose/Risk/Evidence fields are
+	// in-RAM review artifacts that are never persisted to CRs, Secrets,
+	// ConfigMaps, Events, or notifier payloads (verified against
+	// internal/mcpserver consumers and pinned by the mcpserver privacy
+	// regression suite), so they are not echoed here; Evidence is by design a
+	// verbatim prompt excerpt and is integrity-checked separately by
+	// evidenceExcerptsIntact.
+	//
+	// When NO prompt evidence was delivered (Missing trust / empty prompt)
+	// there is nothing to contain against, so the check is skipped.
+	promptEvidence := sanitizedPromptEvidence(input.UserPrompt)
+	if justificationEchoesPrompt(dec.Justification, promptEvidence) {
+		r.logger.Warn("llm auto-reviewer: decision justification withheld: contained verbatim captured-prompt content",
+			slog.String("request_name", input.NAR.Name),
+			slog.String("api_mode", string(r.cfg.LLMAPIMode)),
+		)
+		dec.Justification = withheldJustificationReason
+	}
+
 	// WP4 item-level enforcement: when the decision carries per-item
 	// assessments (non-nil items slice, including an empty one), verify
 	// evidence-excerpt integrity against the exact delivered prompt evidence
@@ -223,7 +293,6 @@ func (r *Reviewer) Review(ctx context.Context, input ReviewInput) Decision {
 	// Stage P10b), which consumes llm.BuildExpectedItems +
 	// llm.AggregateDecision directly.
 	if dec.Items != nil {
-		promptEvidence := sanitizedPromptEvidence(input.UserPrompt)
 		trust := effectivePromptTrust(input.PromptTrust, promptEvidence != "")
 		if !evidenceExcerptsIntact(dec.Items, trust, promptEvidence) {
 			return r.failClosed(errors.New("item evidence excerpt failed integrity check"), input.NAR.Name)
@@ -231,6 +300,30 @@ func (r *Reviewer) Review(ctx context.Context, input ReviewInput) Decision {
 		return AggregateDecision(expected, dec, trust)
 	}
 	return dec
+}
+
+// justificationEchoesPrompt reports whether text contains any run of at
+// least minJustificationEchoRunes runes that appears VERBATIM in
+// promptEvidence (exact substring matching — no trimming, case folding, or
+// whitespace collapsing, matching the evidenceExcerptsIntact comparison
+// semantics). Checking windows of exactly minJustificationEchoRunes runes is
+// complete: any contained run of >= N runes contains a contained run of
+// exactly N runes. An empty promptEvidence means no prompt was delivered, so
+// there is nothing to contain against and the result is always false.
+func justificationEchoesPrompt(text, promptEvidence string) bool {
+	if promptEvidence == "" {
+		return false
+	}
+	runes := []rune(text)
+	if len(runes) < minJustificationEchoRunes {
+		return false
+	}
+	for i := 0; i+minJustificationEchoRunes <= len(runes); i++ {
+		if strings.Contains(promptEvidence, string(runes[i:i+minJustificationEchoRunes])) {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildPrompts constructs the hardened system prompt and delimiter-isolated
