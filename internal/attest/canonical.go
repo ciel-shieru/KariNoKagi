@@ -9,13 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"karinokagi.jjgadgets.tech/internal/jsonstrict"
 )
 
 // KariNoKagi's exact 5 MCP tool names (PLAN.md §4.2 & §5).
@@ -121,178 +122,20 @@ func CanonicalizeJSON(raw []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// parseStrictJSON parses raw as exactly one strict JSON value, rejecting
+// duplicate object keys at every nesting level (compared by exact decoded
+// key identity, so \u-escaped keys collide with their unescaped equivalents),
+// trailing tokens, invalid UTF-8, lone UTF-16 surrogate escapes, malformed
+// JSON, and nesting beyond maxJSONDepth.
+//
+// Delegates to the shared internal/jsonstrict parser so the hook, attestor,
+// MCP server and Reviewer boundaries all accept byte-identical JSON syntax
+// (PLAN.md §2.5). Rejection semantics are unchanged from the historical
+// inline parser; RFC 8785 JCS output is pinned byte-for-byte by
+// jcs_compatibility_test.go. Returned errors are static jsonstrict sentinels;
+// callers wrap them with ErrInvalidInput.
 func parseStrictJSON(raw []byte) (any, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, errors.New("empty JSON payload")
-	}
-	if !utf8.Valid(raw) {
-		return nil, errors.New("invalid UTF-8")
-	}
-	if err := rejectUnpairedSurrogates(raw); err != nil {
-		return nil, err
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-
-	val, err := decodeValue(dec, 0)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("unexpected trailing JSON content")
-	}
-	return val, nil
-}
-
-// rejectUnpairedSurrogates scans JSON string literals for \uXXXX escapes and
-// rejects lone UTF-16 surrogates (U+D800..U+DFFF without a valid high+low pair)
-// before encoding/json can silently coerce them into U+FFFD (RFC 8785 / I-JSON).
-func rejectUnpairedSurrogates(raw []byte) error {
-	inString := false
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if !inString {
-			if c == '"' {
-				inString = true
-			}
-			continue
-		}
-		if c == '"' {
-			inString = false
-			continue
-		}
-		if c != '\\' {
-			continue
-		}
-		if i+1 >= len(raw) {
-			return errors.New("unterminated JSON escape sequence")
-		}
-		next := raw[i+1]
-		if next != 'u' {
-			// Skip escaped character (including \\ and \").
-			i++
-			continue
-		}
-		u1, ok := parseHex4(raw, i+2)
-		if !ok {
-			return errors.New("invalid \\uXXXX escape sequence")
-		}
-		i += 5 // loop increments i by 1, landing on byte after 4 hex digits
-		switch {
-		case u1 >= 0xD800 && u1 <= 0xDBFF:
-			// High surrogate must be immediately followed by a low surrogate \uDC00..\uDFFF.
-			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
-				return errors.New("unpaired UTF-16 high surrogate escape")
-			}
-			u2, ok2 := parseHex4(raw, i+3)
-			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
-				return errors.New("unpaired UTF-16 high surrogate escape")
-			}
-			i += 6
-		case u1 >= 0xDC00 && u1 <= 0xDFFF:
-			return errors.New("unpaired UTF-16 low surrogate escape")
-		}
-	}
-	return nil
-}
-
-func parseHex4(b []byte, start int) (uint16, bool) {
-	if start+4 > len(b) {
-		return 0, false
-	}
-	var out uint16
-	for j := range 4 {
-		c := b[start+j]
-		var nibble uint16
-		switch {
-		case c >= '0' && c <= '9':
-			nibble = uint16(c - '0')
-		case c >= 'a' && c <= 'f':
-			nibble = uint16(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			nibble = uint16(c-'A') + 10
-		default:
-			return 0, false
-		}
-		out = (out << 4) | nibble
-	}
-	return out, true
-}
-
-func decodeValue(dec *json.Decoder, depth int) (any, error) {
-	if depth > maxJSONDepth {
-		return nil, fmt.Errorf("JSON nesting exceeds maximum depth %d", maxJSONDepth)
-	}
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	return decodeFromToken(dec, tok, depth)
-}
-
-func decodeFromToken(dec *json.Decoder, tok json.Token, depth int) (any, error) {
-	switch t := tok.(type) {
-	case json.Delim:
-		switch t {
-		case '{':
-			obj := make(map[string]any)
-			for dec.More() {
-				keyTok, err := dec.Token()
-				if err != nil {
-					return nil, err
-				}
-				key, ok := keyTok.(string)
-				if !ok {
-					return nil, errors.New("expected string object key")
-				}
-				if _, dup := obj[key]; dup {
-					return nil, fmt.Errorf("duplicate JSON object key %q", key)
-				}
-				val, err := decodeValue(dec, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				obj[key] = val
-			}
-			endTok, err := dec.Token()
-			if err != nil {
-				return nil, err
-			}
-			if endTok != json.Delim('}') {
-				return nil, errors.New("expected closing '}'")
-			}
-			return obj, nil
-		case '[':
-			arr := make([]any, 0)
-			for dec.More() {
-				val, err := decodeValue(dec, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, val)
-			}
-			endTok, err := dec.Token()
-			if err != nil {
-				return nil, err
-			}
-			if endTok != json.Delim(']') {
-				return nil, errors.New("expected closing ']'")
-			}
-			return arr, nil
-		default:
-			return nil, fmt.Errorf("unexpected JSON delimiter %q", t)
-		}
-	case json.Number:
-		f, err := strconv.ParseFloat(t.String(), 64)
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return nil, fmt.Errorf("invalid or non-finite JSON number %q", t.String())
-		}
-		return f, nil
-	case string, bool, nil:
-		return t, nil
-	default:
-		return nil, fmt.Errorf("unsupported JSON token type %T", tok)
-	}
+	return jsonstrict.Parse(raw, jsonstrict.Limits{MaxDepth: maxJSONDepth})
 }
 
 func writeCanonicalValue(buf *bytes.Buffer, v any) error {

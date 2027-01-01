@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 
 	"karinokagi.jjgadgets.tech/internal/attest"
 	"karinokagi.jjgadgets.tech/internal/config"
+	"karinokagi.jjgadgets.tech/internal/jsonstrict"
 	"karinokagi.jjgadgets.tech/internal/logging"
 	"karinokagi.jjgadgets.tech/internal/peer"
 )
@@ -33,7 +35,16 @@ const (
 	maxAttestBodyBytes = 256 << 10 // 256 KiB
 	maxSessionIDLen    = 256
 	maxUserPromptBytes = 64 << 10 // 64 KiB
+
+	// maxAttestJSONDepth bounds attestation envelope nesting (shared-parser
+	// semantics: the top-level value is depth 0; deeper values are rejected).
+	maxAttestJSONDepth = 64
 )
+
+// attestEnvelopeAllowedKeys is the EXACT case-sensitive top-level allowlist for
+// POST /api/v1/attest (PLAN.md §4.2). encoding/json case-folding is defeated by
+// checking structural keys before typed decoding (ADR 0009; PLAN.md §3.1).
+var attestEnvelopeAllowedKeys = []string{"tool_name", "tool_input", "session_id", "user_prompt"}
 
 // PeerAttestationPopper abstracts sibling-replica RAM lookup and non-destructive
 // hash inspection for Active-Active HA attestation resolution.
@@ -312,11 +323,8 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAttestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
-	var req AttestRequest
-	if err := dec.Decode(&req); err != nil {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeAttestError(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -325,8 +333,35 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		writeAttestError(w, http.StatusBadRequest, "unexpected trailing JSON content")
+
+	// Structural strict parse BEFORE typed decoding: one JSON object, no
+	// trailing data, duplicate-free exact keys at every nesting level, bounded
+	// depth. encoding/json alone accepts duplicate exact top-level keys
+	// (last-wins) and case-folded field names (ADR 0009; PLAN.md §3.1).
+	envelope, err := jsonstrict.ParseObject(rawBody, jsonstrict.Limits{
+		MaxBytes: maxAttestBodyBytes,
+		MaxDepth: maxAttestJSONDepth,
+	})
+	if err != nil {
+		if errors.Is(err, jsonstrict.ErrTooLarge) {
+			writeAttestError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	for key := range envelope {
+		if !slices.Contains(attestEnvelopeAllowedKeys, key) {
+			writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	var req AttestRequest
+	if err := dec.Decode(&req); err != nil {
+		writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
 

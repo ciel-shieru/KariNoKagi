@@ -18,6 +18,7 @@ import (
 
 	"karinokagi.jjgadgets.tech/api/v1alpha1"
 	"karinokagi.jjgadgets.tech/internal/config"
+	"karinokagi.jjgadgets.tech/internal/jsonstrict"
 	"karinokagi.jjgadgets.tech/internal/review/human"
 )
 
@@ -26,6 +27,9 @@ const (
 	maxResponseBytes = 1 << 20 // 1 MiB
 	// maxJustificationRunes bounds returned LLM decision justifications.
 	maxJustificationRunes = 2000
+	// maxDecisionJSONDepth bounds Reviewer LLM decision JSON nesting depth
+	// (shared-parser semantics: the top-level value is depth 0).
+	maxDecisionJSONDepth = 64
 
 	decisionSchemaName = "network_access_decision"
 
@@ -514,45 +518,92 @@ func (r *Reviewer) postJSON(ctx context.Context, endpoint string, payload any) (
 	return limited, nil
 }
 
-// parseStrictDecision parses the LLM JSON output strictly without ever echoing
-// attacker-controllable field names or values into returned error strings.
+// decisionLimits bounds the strict structural parse of Reviewer LLM output.
+// The HTTP transport already caps response bodies at maxResponseBytes; these
+// limits also bound direct parseStrictDecision calls and any future caller,
+// failing closed on oversized, deeply nested, or array-heavy structured
+// output within bounded memory/time.
+var decisionLimits = jsonstrict.Limits{
+	MaxBytes:       maxResponseBytes,
+	MaxDepth:       maxDecisionJSONDepth,
+	MaxStringRunes: maxResponseBytes, // strings are bounded by MaxBytes anyway
+	// MaxItems headroom covers the future per-permission item schema
+	// (ADR 0014 MaxAssessedItems = 128); today's two-key decision schema
+	// contains no arrays at all, so any array here is already invalid output.
+	MaxItems: 256,
+}
+
+// parseStrictDecision parses the LLM JSON output strictly: one JSON object
+// with EXACTLY the keys {action, justification} — case-exact, duplicate-free
+// at every nesting level, no trailing data — with required string fields,
+// action exactly allow|deny|ask-human, and a justification that is non-empty
+// after sanitisation and bounded to maxJustificationRunes runes.
+//
+// SECURITY: it never echoes attacker-controllable field names or values into
+// returned error strings (jsonstrict errors are static sentinels; standard
+// library syntax errors that could quote model output are collapsed), and no
+// malformed, ambiguous, or partially decoded response can ever become allow:
+// every rejection path returns the zero Decision.
 func parseStrictDecision(raw string) (Decision, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return Decision{}, errors.New("empty LLM decision payload")
 	}
 
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-
-	var parsed struct {
-		Action        string `json:"action"`
-		Justification string `json:"justification"`
+	parsed, err := jsonstrict.ParseObject([]byte(trimmed), decisionLimits)
+	if err != nil {
+		return Decision{}, mapDecisionParseError(err)
 	}
-	if err := dec.Decode(&parsed); err != nil {
-		// Never return err.Error(): DisallowUnknownFields echoes raw unknown key
-		// names, which a prompt-injected LLM could set to verified_user_prompt.
+
+	// Exact two-key contract (case-exact; the item-level schema arrives in a
+	// later phase). Any missing, extra, or case-folded key fails closed.
+	if len(parsed) != 2 {
 		return Decision{}, errors.New("invalid LLM decision JSON")
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return Decision{}, errors.New("unexpected trailing tokens in LLM decision JSON")
+	actionVal, hasAction := parsed["action"]
+	justVal, hasJustification := parsed["justification"]
+	if !hasAction || !hasJustification {
+		return Decision{}, errors.New("invalid LLM decision JSON")
+	}
+	actionStr, isActionString := actionVal.(string)
+	if !isActionString {
+		return Decision{}, errors.New("invalid LLM decision JSON")
+	}
+	justStr, isJustString := justVal.(string)
+	if !isJustString {
+		return Decision{}, errors.New("invalid LLM decision JSON")
 	}
 
-	justification := sanitizeJustification(parsed.Justification)
+	justification := sanitizeJustification(justStr)
 	if justification == "" {
 		return Decision{}, errors.New("LLM decision missing non-empty justification")
 	}
 
-	switch Action(parsed.Action) {
+	switch Action(actionStr) {
 	case ActionAllow, ActionDeny, ActionAskHuman:
 		return Decision{
-			Action:        Action(parsed.Action),
+			Action:        Action(actionStr),
 			Justification: justification,
 		}, nil
 	default:
-		// Never echo parsed.Action to prevent reflected prompt exfiltration in logs.
+		// Never echo actionStr to prevent reflected prompt exfiltration in logs.
 		return Decision{}, errors.New("unknown LLM decision action")
+	}
+}
+
+// mapDecisionParseError maps jsonstrict sentinels to static error strings.
+// Untrusted model keys, values, and characters are never reflected into
+// returned errors or logs (watch-out 18).
+func mapDecisionParseError(err error) error {
+	switch {
+	case errors.Is(err, jsonstrict.ErrDuplicateKey):
+		return errors.New("duplicate key in LLM decision JSON")
+	case errors.Is(err, jsonstrict.ErrTrailingData):
+		return errors.New("unexpected trailing tokens in LLM decision JSON")
+	case errors.Is(err, jsonstrict.ErrDepthExceeded), errors.Is(err, jsonstrict.ErrTooLarge):
+		return errors.New("LLM decision JSON exceeds size or nesting limits")
+	default:
+		return errors.New("invalid LLM decision JSON")
 	}
 }
 
