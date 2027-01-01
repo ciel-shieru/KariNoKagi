@@ -39,7 +39,7 @@
 │   │   ├── values.karinokagi.schema.json # Tracked $ref source -> composed to values.schema.json
 │   │   ├── scripts/build-schema.sh # Offline $ref resolver for Helm v4.3.3 GHSA-93vf-7wpc-3qjq
 │   │   └── templates/              # common.yaml, _helpers.tpl, cert-manager, mutatingwebhook, vap, rbac
-│   └── hooks/                      # Shared karinokagi-hook.sh + 6 harness configs + 12-suite test_hooks.sh
+│   └── hooks/                      # Shared karinokagi-hook.sh + 6 harness configs + 12-suite test_hooks.sh + 13-suite test_hooks_part2.sh
 ├── test/e2e/                       # //go:build e2e: 2-replica Active-Active harness + kind cluster E2E
 ├── .github/workflows/              # SHA-pinned ci.yaml & release.yaml (binaries, OCI image, OCI chart + cosign)
 └── .agents/docs/                   # Deep agent docs, PLAN*.md, REVIEWER-*.md, and ADRs (0001–0014)
