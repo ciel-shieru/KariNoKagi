@@ -54,7 +54,7 @@
 | `001c8ae` | `docs(pqc): apply review follow-ups (Go 1.27.5 references, ledger SHA, harness comment)` | `fix-review` | **Approved — signed off 1.0/6.0 (2026-12-30, zero required changes)** |
 | `d8ae152` (+ fix `6537dfe`) | `ci(workflows): unify build abstraction & release-published signing per ADR 0014 (build.yaml new, release.yaml rewritten, ci.yaml workflow_call, actionlint gate, docs)` | `implementer` (ADR 0014) | **Approved — review signed off 1.0/6.0 (2026-12-30, round 2, zero required changes) + security audit CLEAN (F-1/I-4 fixed in `6537dfe`)** |
 | `d236417` | `ci(workflows): push OCI artifacts under build tags in direct mode, fork-gated (ADR 0015)` | `implementer2` (ADR 0015) | **Approved — review signed off 1.0/6.0 (2027-01-01, zero required changes) + security audit CLEAN (no fixes required)** |
-| `pending commit` | `ci(workflows): base dev chart versions on the latest GitHub release tag (ADR 0016)` | `implementer3` (ADR 0016) | Pending review |
+| `bc24cf1` | `ci(workflows): base dev chart versions on the latest GitHub release tag (ADR 0016)` | `implementer3` (ADR 0016) | **Approved — review signed off 1.0/6.0 (2027-01-02, 100% coverage, zero required changes) + security audit CLEAN (no fixes required)** |
 
 ---
 
