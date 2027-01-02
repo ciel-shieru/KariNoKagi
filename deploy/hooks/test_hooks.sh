@@ -12,6 +12,10 @@
 #   - Stop (turn-end) & SessionEnd (session-end) shred/delete prompt file & call lifecycle endpoints
 #   - JSON injection / special character fidelity
 #   - Hermes Agent Python plugin & JSON config validation for all harnesses
+#   - Part 2 (test_hooks_part2.sh): PLAN Stage B §3.2 prompt-capture &
+#     per-turn correlation suites (regression + clearly-marked expected-fail)
+#   - Part 2 (test_hooks_part2.sh): PLAN Stage B §3.2 prompt-capture &
+#     per-turn correlation suites (regression + clearly-marked expected-fail)
 
 set -euo pipefail
 
@@ -300,7 +304,11 @@ done
 [[ "$before" == "$(req_count)" ]] || fail "smuggled _attestation_id still attempted an HTTP request!"
 pass "PreToolUse fails closed (exit 2) on HTTP 403/500, empty attestation_id, unreachable server, missing token/prompt, dir path, and _attestation_id smuggling"
 
-# 9. Stop (turn-end) and SessionEnd (session-end) shred prompt and call lifecycle endpoints.
+# 9. Stop (turn-end) and SessionEnd (session-end) remove staged evidence and call lifecycle
+# endpoints. turn-end removes the staged prompt only when the staged-turn marker proves it is
+# the last staged turn for the session (P11: a delayed Stop must not erase a newer turn);
+# session-end always purges the session's evidence. Removal is best-effort, not guaranteed
+# secure erasure (see deploy/hooks/README.md).
 reset_state
 jq -n '{session_id: "sess_123"}' | "$HOOK" turn-end
 [[ ! -e "${PROMPT_DIR}/sess_123.prompt" ]] || fail "turn-end did not delete prompt file"
@@ -325,7 +333,7 @@ jq -n '{session_id: "sess_789"}' | "$HOOK" turn-end >/dev/null 2>&1 || rc=$?
 (( rc == 2 )) || fail "turn-end should fail closed on HTTP 500"
 [[ ! -e "${PROMPT_DIR}/sess_789.prompt" ]] || fail "turn-end left prompt file behind after HTTP 500"
 reset_state
-pass "Stop (turn-end) and SessionEnd (session-end) shred prompt unconditionally and call lifecycle APIs"
+pass "Stop (turn-end) removes the last staged turn's prompt (marker-gated) and SessionEnd always purges; lifecycle APIs called"
 
 # 10. Hermes Agent Python plugin integration test.
 PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR" "$PROMPT_DIR" "$SERVER_STATE" <<'PYEOF'
@@ -456,5 +464,16 @@ for cfg in claude-code.settings.json qwen-code.settings.json codex.hooks.json de
 done
 grep -Fq "$EXPECTED_REGEX" "${SCRIPT_DIR}/opencode-plugin.ts" || fail "opencode-plugin.ts missing exact tool regex"
 pass "All 6 harness configs/plugins validated with exact PreToolUse regex"
+
+# 13. Part 2: PLAN Stage B §3.2 prompt-capture & per-turn correlation suites.
+# Sourced so the original suites above keep their harness style; part2 adds
+# regression suites (must pass) and clearly-marked expected-fail suites that
+# assert not-yet-implemented hardening behavior (see test_hooks_part2.sh).
+if [[ -f "${SCRIPT_DIR}/test_hooks_part2.sh" ]]; then
+  # shellcheck source=./test_hooks_part2.sh
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/test_hooks_part2.sh"
+  run_part2_suites
+fi
 
 printf '\nALL %d HOOK TESTS PASSED.\n' "$PASS"

@@ -19,7 +19,7 @@ const (
 	// DefaultTTL is the default single-use attestation lifetime (PLAN.md §2.2.2).
 	DefaultTTL = 15 * time.Second
 	// DefaultMaxEntries bounds RAM consumption against attestation floods.
-	DefaultMaxEntries = 10000
+	DefaultMaxEntries  = 10000
 	attestationIDBytes = 16 // 128-bit CSPRNG ID
 )
 
@@ -50,7 +50,12 @@ type Record struct {
 	ServiceAccount     string    `json:"service_account"`
 	SessionID          string    `json:"session_id"`
 	UserPrompt         string    `json:"user_prompt,omitempty"`
-	ExpiresAt          time.Time `json:"expires_at"`
+	// PromptTrust is the server-derived prompt-provenance trust level stamped
+	// by HandleAttest (ADR 0016 §2). It is not secret (only the prompt text is)
+	// and crosses the peer mesh on the record wire payload so trust always
+	// follows the evidence; consumers fail closed on absence or mismatch.
+	PromptTrust PromptTrust `json:"prompt_trust"`
+	ExpiresAt   time.Time   `json:"expires_at"`
 }
 
 // LogValue implements slog.LogValuer so UserPrompt is never emitted to logs.
@@ -70,14 +75,16 @@ func (r Record) LogValue() slog.Value {
 		slog.String("service_account", r.ServiceAccount),
 		slog.String("session_id", r.SessionID),
 		slog.String("user_prompt", promptVal),
+		slog.String("prompt_trust", string(r.PromptTrust)),
 		slog.Time("expires_at", r.ExpiresAt),
 	)
 }
 
-// String implements fmt.Stringer with UserPrompt redacted.
+// String implements fmt.Stringer with UserPrompt redacted. The prompt
+// provenance trust level is not secret and MAY be rendered.
 func (r Record) String() string {
-	return fmt.Sprintf("Record{id=%s tool=%s ns=%s pod=%s uid=%s session=%s userPrompt=%s}",
-		r.ID, r.ToolName, r.Namespace, r.PodName, r.PodUID, r.SessionID, logging.RedactedValue)
+	return fmt.Sprintf("Record{id=%s tool=%s ns=%s pod=%s uid=%s session=%s userPrompt=%s promptTrust=%s}",
+		r.ID, r.ToolName, r.Namespace, r.PodName, r.PodUID, r.SessionID, logging.RedactedValue, r.PromptTrust)
 }
 
 // GoString implements fmt.GoStringer so %#v formatting never leaks UserPrompt.

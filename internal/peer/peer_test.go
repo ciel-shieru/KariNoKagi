@@ -719,7 +719,9 @@ func TestPeerEndToEndPopAttestationAndPromptFetch(t *testing.T) {
 
 	// 3. FetchPrompt on local miss -> fetches from Replica A, then wipes on Delete.
 	narUID := types.UID("nar-uid-999")
-	promptsA.Put(narUID, "PRIVATE_REVIEW_PROMPT_XYZ", 5*time.Minute)
+	if err := promptsA.Put(narUID, "PRIVATE_REVIEW_PROMPT_XYZ", 5*time.Minute); err != nil {
+		t.Fatalf("Put = %v, want nil", err)
+	}
 
 	gotPrompt, ok := fetcher.FetchPrompt(ctx, narUID)
 	if !ok || gotPrompt != "PRIVATE_REVIEW_PROMPT_XYZ" {
@@ -1139,7 +1141,9 @@ func TestPeerClientDiscoveryTimeoutFailsClosed(t *testing.T) {
 
 	t.Run("DeletePromptAll", func(t *testing.T) {
 		narUID := types.UID("nar-uid-wipe-on-timeout")
-		localPrompts.Put(narUID, "EPHEMERAL_PROMPT", time.Minute)
+		if err := localPrompts.Put(narUID, "EPHEMERAL_PROMPT", time.Minute); err != nil {
+			t.Fatalf("Put = %v, want nil", err)
+		}
 
 		start := time.Now()
 		cli.DeletePromptAll(outerCtx, narUID)

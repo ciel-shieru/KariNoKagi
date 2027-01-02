@@ -628,8 +628,8 @@ func TestFQDNPatternsOverlap(t *testing.T) {
 		{"api.example.com", "a..b", true},
 	}
 	for _, tc := range tests {
-		if got := fqdnPatternsOverlap(tc.req, tc.blk); got != tc.want {
-			t.Errorf("fqdnPatternsOverlap(%q, %q) = %v, want %v", tc.req, tc.blk, got, tc.want)
+		if got := config.FQDNPatternsOverlap(tc.req, tc.blk); got != tc.want {
+			t.Errorf("config.FQDNPatternsOverlap(%q, %q) = %v, want %v", tc.req, tc.blk, got, tc.want)
 		}
 	}
 }

@@ -676,3 +676,115 @@ func TestConfigLogValueRedactsAllSecrets(t *testing.T) {
 		t.Errorf("config.llm_api_key = %v, want %q", cfgMap["llm_api_key"], logging.RedactedValue)
 	}
 }
+
+// PLAN.md Section 3.6 (Stage B) — human escalation availability and fallback
+// contract at the configuration level. Cases marked [INTENDED-FAILURE] encode
+// the requirement that REVIEW_MODE=llm cannot expose the ask-human action
+// without a configured human notifier; today Validate() does not check this
+// (only the composition root rejects REVIEW_MODE=alert without a notifier).
+// [REGRESSION] cases pass today and must keep passing.
+func TestLLMEscalationAvailabilityContract(t *testing.T) {
+	t.Parallel()
+
+	llmEnv := func() map[string]string {
+		env := baseValidEnv()
+		env["REVIEW_MODE"] = "llm"
+		env["LLM_BASE_URL"] = "https://llm.example.test/v1"
+		env["LLM_MODEL"] = "gpt-5"
+		return env
+	}
+
+	t.Run("alert mode without notifier is notifier-less at config level", func(t *testing.T) {
+		// REVIEW_MODE=alert REQUIRES an active human notifier. The rejection is
+		// enforced at the composition root (cmd/karinokagi WireManager, covered
+		// by TestWireManager); at config level the predicate used there must be
+		// exact. [REGRESSION]
+		env := baseValidEnv()
+		cfg, err := LoadWithEnv(nil, env)
+		if err != nil {
+			t.Fatalf("[REGRESSION] LoadWithEnv(alert, no notifier) error = %v", err)
+		}
+		if cfg.ReviewMode != ReviewModeAlert {
+			t.Errorf("[REGRESSION] ReviewMode = %q, want alert", cfg.ReviewMode)
+		}
+		if cfg.HasHumanNotifier() {
+			t.Errorf("[REGRESSION] HasHumanNotifier() = true without any notifier configured")
+		}
+
+		env["WEBHOOK_URL"] = "https://hooks.example.test/karinokagi"
+		cfg2, err := LoadWithEnv(nil, env)
+		if err != nil {
+			t.Fatalf("[REGRESSION] LoadWithEnv(alert, webhook) error = %v", err)
+		}
+		if !cfg2.HasHumanNotifier() {
+			t.Errorf("[REGRESSION] HasHumanNotifier() = false with WEBHOOK_URL configured")
+		}
+	})
+
+	t.Run("llm error fallback ask-human without notifier degrades to deny", func(t *testing.T) {
+		// [REGRESSION]: EffectiveLLMErrorFallback must never promise an escalation
+		// path that cannot reach a human. P8 setup adaptation: Validate now
+		// rejects REVIEW_MODE=llm without a notifier at startup, so this case
+		// validates WITH a notifier and then clears WebhookURL to simulate the
+		// runtime condition (same pattern as the mcpserver P1 fails-closed tests).
+		// All assertions below are unchanged.
+		env := llmEnv()
+		env["LLM_ERROR_FALLBACK"] = "ask-human"
+		env["WEBHOOK_URL"] = "https://hooks.example.test/karinokagi"
+		cfg, err := LoadWithEnv(nil, env)
+		if err != nil {
+			t.Fatalf("LoadWithEnv error = %v", err)
+		}
+		cfg.WebhookURL = ""
+		if cfg.HasHumanNotifier() {
+			t.Fatalf("test setup: notifier unexpectedly configured")
+		}
+		if got := cfg.EffectiveLLMErrorFallback(); got != LLMErrorFallbackDeny {
+			t.Errorf("[REGRESSION] EffectiveLLMErrorFallback() = %q, want deny", got)
+		}
+	})
+
+	t.Run("llm error fallback ask-human with notifier remains ask-human", func(t *testing.T) {
+		// [REGRESSION]
+		env := llmEnv()
+		env["LLM_ERROR_FALLBACK"] = "ask-human"
+		env["WEBHOOK_URL"] = "https://hooks.example.test/karinokagi"
+		cfg, err := LoadWithEnv(nil, env)
+		if err != nil {
+			t.Fatalf("LoadWithEnv error = %v", err)
+		}
+		if got := cfg.EffectiveLLMErrorFallback(); got != LLMErrorFallbackAskHuman {
+			t.Errorf("[REGRESSION] EffectiveLLMErrorFallback() = %q, want ask-human", got)
+		}
+	})
+
+	t.Run("llm mode without notifier rejected by Validate", func(t *testing.T) {
+		// [INTENDED-FAILURE]: REVIEW_MODE=llm exposes the three-action reviewer
+		// contract (allow/deny/ask-human). ask-human MUST NOT be offered when no
+		// human notifier is configured: either reject at validation/startup or
+		// convert ask-human to fail-closed denial before PendingReview. PLAN 3.6
+		// prefers startup rejection, so Validate must fail here.
+		for _, fallback := range []string{"ask-human", "deny"} {
+			env := llmEnv()
+			env["LLM_ERROR_FALLBACK"] = fallback
+			cfg, err := LoadWithEnv(nil, env)
+			if err == nil {
+				t.Errorf("[INTENDED-FAILURE] REVIEW_MODE=llm with LLM_ERROR_FALLBACK=%s and no human notifier passed Validate (ask-human escalation would be a notification black hole)", fallback)
+				continue
+			}
+			if cfg != nil {
+				t.Errorf("expected nil config on validation failure, got non-nil")
+			}
+		}
+	})
+
+	t.Run("llm mode with notifier validates cleanly", func(t *testing.T) {
+		// [REGRESSION] control: with a notifier configured, llm mode must stay valid.
+		env := llmEnv()
+		env["LLM_ERROR_FALLBACK"] = "ask-human"
+		env["WEBHOOK_URL"] = "https://hooks.example.test/karinokagi"
+		if _, err := LoadWithEnv(nil, env); err != nil {
+			t.Errorf("[REGRESSION] LoadWithEnv(llm, webhook notifier) error = %v", err)
+		}
+	})
+}

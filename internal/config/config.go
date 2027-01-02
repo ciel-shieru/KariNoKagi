@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"net/url"
@@ -78,6 +79,17 @@ const (
 	LLMErrorFallbackAskHuman LLMErrorFallback = "ask-human"
 )
 
+// PromptTrustMin selects the minimum prompt provenance trust level required for
+// automatic LLM allow decisions (ADR 0018). "missing" is intentionally impossible.
+type PromptTrustMin string
+
+const (
+	PromptTrustMinVerified   PromptTrustMin = "verified"
+	PromptTrustMinUnverified PromptTrustMin = "unverified"
+)
+
+const maxLLMSecurityPostureBytes = 64 << 10 // 64 KiB
+
 // AuthorizedSubject is an immutable (namespace, serviceAccount) pair permitted
 // to call KariNoKagi attestation and lifecycle endpoints.
 type AuthorizedSubject struct {
@@ -125,12 +137,15 @@ type Config struct {
 	AttestationTTL         time.Duration       `env:"ATTESTATION_TTL"`
 
 	// Guardrails
-	BlockedCIDRs            []string       `env:"BLOCKED_CIDRS" envSeparator:","`
-	ParsedBlockedCIDRs      []netip.Prefix `env:"-"`
-	MinIPv4PrefixLen        int            `env:"MIN_IPV4_PREFIX_LEN"`
-	MinIPv6PrefixLen        int            `env:"MIN_IPV6_PREFIX_LEN"`
-	BlockedFQDNPatterns     []string       `env:"BLOCKED_FQDN_PATTERNS" envSeparator:","`
-	BlockedTargetNamespaces []string       `env:"BLOCKED_TARGET_NAMESPACES" envSeparator:","`
+	BlockedCIDRs                []string       `env:"BLOCKED_CIDRS" envSeparator:","`
+	ParsedBlockedCIDRs          []netip.Prefix `env:"-"`
+	MinIPv4PrefixLen            int            `env:"MIN_IPV4_PREFIX_LEN"`
+	MinIPv6PrefixLen            int            `env:"MIN_IPV6_PREFIX_LEN"`
+	BlockedFQDNPatterns         []string       `env:"BLOCKED_FQDN_PATTERNS" envSeparator:","`
+	BlockedTargetNamespaces     []string       `env:"BLOCKED_TARGET_NAMESPACES" envSeparator:","`
+	RequireHumanFQDNPatterns    []string       `env:"REQUIRE_HUMAN_FQDN_PATTERNS" envSeparator:","`
+	RequireHumanPorts           []int32        `env:"REQUIRE_HUMAN_PORTS" envSeparator:","`
+	RequireHumanPodDestinations bool           `env:"REQUIRE_HUMAN_POD_DESTINATIONS"`
 
 	// Validity & Retention
 	ValidityMode    ValidityMode  `env:"VALIDITY_MODE"`
@@ -145,16 +160,18 @@ type Config struct {
 	DenyReasonPresets    []string      `env:"-"`
 
 	// LLM Auto-Reviewer
-	LLMAPIMode             LLMAPIMode       `env:"LLM_API_MODE"`
-	LLMJSONObjectFallback  bool             `env:"LLM_JSON_OBJECT_FALLBACK"`
-	LLMBaseURL             string           `env:"LLM_BASE_URL"`
-	LLMAPIKey              logging.Secret   `env:"LLM_API_KEY"`
-	LLMModel               string           `env:"LLM_MODEL"`
-	LLMTimeout             time.Duration    `env:"LLM_TIMEOUT"`
-	LLMTemperature         float64          `env:"LLM_TEMPERATURE"`
-	LLMSecurityPosture     string           `env:"LLM_SECURITY_POSTURE"`
-	LLMSecurityPostureFile string           `env:"LLM_SECURITY_POSTURE_FILE"`
-	LLMErrorFallback       LLMErrorFallback `env:"LLM_ERROR_FALLBACK"`
+	LLMAPIMode                 LLMAPIMode       `env:"LLM_API_MODE"`
+	LLMJSONObjectFallback      bool             `env:"LLM_JSON_OBJECT_FALLBACK"`
+	LLMBaseURL                 string           `env:"LLM_BASE_URL"`
+	LLMAllowInsecureHTTP       bool             `env:"LLM_ALLOW_INSECURE_HTTP"`
+	LLMAPIKey                  logging.Secret   `env:"LLM_API_KEY"`
+	LLMModel                   string           `env:"LLM_MODEL"`
+	LLMTimeout                 time.Duration    `env:"LLM_TIMEOUT"`
+	LLMTemperature             float64          `env:"LLM_TEMPERATURE"`
+	LLMSecurityPosture         string           `env:"LLM_SECURITY_POSTURE"`
+	LLMSecurityPostureFile     string           `env:"LLM_SECURITY_POSTURE_FILE"`
+	LLMErrorFallback           LLMErrorFallback `env:"LLM_ERROR_FALLBACK"`
+	PromptTrustMinForAutoAllow PromptTrustMin   `env:"PROMPT_TRUST_MIN_FOR_AUTO_ALLOW"`
 
 	// Notification Providers
 	WebhookURL     string         `env:"WEBHOOK_URL"`
@@ -237,50 +254,51 @@ func DefaultDenyReasonPresets() []string {
 // DefaultConfig returns a Config initialized with all documented defaults from PLAN.md.
 func DefaultConfig() *Config {
 	return &Config{
-		DomainPrefix:             DefaultDomainPrefix,
-		LogLevel:                 "info",
-		PodNamespace:             "karinokagi",
-		ServiceAccountName:       "karinokagi",
-		MCPListenAddr:            ":8080",
-		WebhookListenAddr:        ":8443",
-		WebhookCertDir:           "/tmp/k8s-webhook-server/serving-certs",
-		PeerListenAddr:           ":8444",
-		PeerCertDir:              "/tmp/k8s-webhook-server/serving-certs",
-		PeerTokenPath:            "/var/run/secrets/karinokagi/peer/token",
-		PeerHeadlessService:      "karinokagi-peer",
-		PeerTLSRequireMLDSA87:    true,
-		MetricsListenAddr:        ":8081",
-		HealthProbeAddr:          ":8082",
-		LeaderElectionEnabled:    true,
-		LeaderElectionID:         "karinokagi-leader-lock",
-		NetworkPolicyKind:        PolicyKindCilium,
-		CiliumDNSRuleMode:        CiliumDNSRuleWildcard,
-		CNPAPIVersion:            CNPAPIVersionV1Beta1,
-		CNPTier:                  "Admin",
-		CNPPriority:              100,
-		AllowedAudiences:         []string{DefaultDomainPrefix},
-		TokenExpirationSeconds:   900,
-		TokenFileMode:            0o440,
-		AttestationTTL:           15 * time.Second,
-		BlockedCIDRs:             DefaultBlockedCIDRs(),
-		MinIPv4PrefixLen:         8,
-		MinIPv6PrefixLen:         16,
-		BlockedFQDNPatterns:      DefaultBlockedFQDNPatterns(),
-		BlockedTargetNamespaces:  []string{"kube-system"},
-		ValidityMode:             ValidityModeTTL,
-		DefaultGrantTTL:          15 * time.Minute,
-		MaxGrantTTL:              time.Hour,
-		AuditRetention:           24 * time.Hour,
-		ReviewMode:               ReviewModeAlert,
-		ReviewTimeout:            5 * time.Minute,
-		DenyReasonPresets:        DefaultDenyReasonPresets(),
-		LLMAPIMode:               LLMAPIModeChatCompletions,
-		LLMTimeout:               30 * time.Second,
-		LLMTemperature:           0.0,
-		LLMErrorFallback:         LLMErrorFallbackDeny,
-		WebhookTimeout:           10 * time.Second,
-		NtfyQuickDenyPresetIndex: 2,
-		PushoverAPIURL:           "https://api.pushover.net/1/messages.json",
+		DomainPrefix:               DefaultDomainPrefix,
+		LogLevel:                   "info",
+		PodNamespace:               "karinokagi",
+		ServiceAccountName:         "karinokagi",
+		MCPListenAddr:              ":8080",
+		WebhookListenAddr:          ":8443",
+		WebhookCertDir:             "/tmp/k8s-webhook-server/serving-certs",
+		PeerListenAddr:             ":8444",
+		PeerCertDir:                "/tmp/k8s-webhook-server/serving-certs",
+		PeerTokenPath:              "/var/run/secrets/karinokagi/peer/token",
+		PeerHeadlessService:        "karinokagi-peer",
+		PeerTLSRequireMLDSA87:      true,
+		MetricsListenAddr:          ":8081",
+		HealthProbeAddr:            ":8082",
+		LeaderElectionEnabled:      true,
+		LeaderElectionID:           "karinokagi-leader-lock",
+		NetworkPolicyKind:          PolicyKindCilium,
+		CiliumDNSRuleMode:          CiliumDNSRuleWildcard,
+		CNPAPIVersion:              CNPAPIVersionV1Beta1,
+		CNPTier:                    "Admin",
+		CNPPriority:                100,
+		AllowedAudiences:           []string{DefaultDomainPrefix},
+		TokenExpirationSeconds:     900,
+		TokenFileMode:              0o440,
+		AttestationTTL:             15 * time.Second,
+		BlockedCIDRs:               DefaultBlockedCIDRs(),
+		MinIPv4PrefixLen:           8,
+		MinIPv6PrefixLen:           16,
+		BlockedFQDNPatterns:        DefaultBlockedFQDNPatterns(),
+		BlockedTargetNamespaces:    []string{"kube-system"},
+		ValidityMode:               ValidityModeTTL,
+		DefaultGrantTTL:            15 * time.Minute,
+		MaxGrantTTL:                time.Hour,
+		AuditRetention:             24 * time.Hour,
+		ReviewMode:                 ReviewModeAlert,
+		ReviewTimeout:              5 * time.Minute,
+		DenyReasonPresets:          DefaultDenyReasonPresets(),
+		LLMAPIMode:                 LLMAPIModeChatCompletions,
+		LLMTimeout:                 30 * time.Second,
+		LLMTemperature:             0.0,
+		LLMErrorFallback:           LLMErrorFallbackDeny,
+		PromptTrustMinForAutoAllow: PromptTrustMinUnverified,
+		WebhookTimeout:             10 * time.Second,
+		NtfyQuickDenyPresetIndex:   2,
+		PushoverAPIURL:             "https://api.pushover.net/1/messages.json",
 	}
 }
 
@@ -357,6 +375,9 @@ func bindAndParseFlags(cfg *Config, args []string) error {
 	fs.IntVar(&cfg.MinIPv6PrefixLen, "min-ipv6-prefix-len", cfg.MinIPv6PrefixLen, "Minimum allowed IPv6 CIDR prefix length")
 	fs.StringSliceVar(&cfg.BlockedFQDNPatterns, "blocked-fqdn-patterns", cfg.BlockedFQDNPatterns, "Blocked destination FQDN patterns")
 	fs.StringSliceVar(&cfg.BlockedTargetNamespaces, "blocked-target-namespaces", cfg.BlockedTargetNamespaces, "Blocked target namespaces for pod destinations")
+	fs.StringSliceVar(&cfg.RequireHumanFQDNPatterns, "require-human-fqdn-patterns", cfg.RequireHumanFQDNPatterns, "FQDN glob patterns that deterministically require human approval")
+	fs.Int32SliceVar(&cfg.RequireHumanPorts, "require-human-ports", cfg.RequireHumanPorts, "Destination TCP/UDP ports that deterministically require human approval")
+	fs.BoolVar(&cfg.RequireHumanPodDestinations, "require-human-pod-destinations", cfg.RequireHumanPodDestinations, "Deterministically require human approval for pod-selector destinations")
 
 	// Validity & Retention
 	fs.StringVar((*string)(&cfg.ValidityMode), "validity-mode", string(cfg.ValidityMode), "Grant validity mode (ttl|turn|session)")
@@ -373,6 +394,7 @@ func bindAndParseFlags(cfg *Config, args []string) error {
 	fs.StringVar((*string)(&cfg.LLMAPIMode), "llm-api-mode", string(cfg.LLMAPIMode), "OpenAI-compatible API mode (chat_completions|responses)")
 	fs.BoolVar(&cfg.LLMJSONObjectFallback, "llm-json-object-fallback", cfg.LLMJSONObjectFallback, "Fallback to json_object response format for local engines")
 	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Base URL for OpenAI-compatible Reviewer LLM")
+	fs.BoolVar(&cfg.LLMAllowInsecureHTTP, "llm-allow-insecure-http", cfg.LLMAllowInsecureHTTP, "Allow plaintext http:// LLM_BASE_URL (default requires https://)")
 	fs.Var(&cfg.LLMAPIKey, "llm-api-key", "API key for Reviewer LLM")
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Model name for Reviewer LLM")
 	fs.DurationVar(&cfg.LLMTimeout, "llm-timeout", cfg.LLMTimeout, "HTTP timeout for Reviewer LLM")
@@ -380,6 +402,7 @@ func bindAndParseFlags(cfg *Config, args []string) error {
 	fs.StringVar(&cfg.LLMSecurityPosture, "llm-security-posture", cfg.LLMSecurityPosture, "Operator security posture prompt text")
 	fs.StringVar(&cfg.LLMSecurityPostureFile, "llm-security-posture-file", cfg.LLMSecurityPostureFile, "Path to file containing operator security posture prompt")
 	fs.StringVar((*string)(&cfg.LLMErrorFallback), "llm-error-fallback", string(cfg.LLMErrorFallback), "Fallback action on LLM error (deny|ask-human)")
+	fs.StringVar((*string)(&cfg.PromptTrustMinForAutoAllow), "prompt-trust-min-for-auto-allow", string(cfg.PromptTrustMinForAutoAllow), "Minimum prompt provenance trust required for LLM auto-allow (verified|unverified)")
 
 	// Notification Providers
 	fs.StringVar(&cfg.WebhookURL, "webhook-url", cfg.WebhookURL, "Custom HTTP webhook URL")
@@ -518,6 +541,25 @@ func (c *Config) Validate() error {
 	}
 	c.BlockedFQDNPatterns = cleanSlice(c.BlockedFQDNPatterns)
 	c.BlockedTargetNamespaces = cleanSlice(c.BlockedTargetNamespaces)
+	c.RequireHumanFQDNPatterns = cleanSlice(c.RequireHumanFQDNPatterns)
+	for _, raw := range c.RequireHumanFQDNPatterns {
+		if err := ValidateFQDNPattern(raw); err != nil {
+			errs = append(errs, fmt.Errorf("REQUIRE_HUMAN_FQDN_PATTERNS invalid entry %q: %w", raw, err))
+		}
+	}
+	if len(c.RequireHumanPorts) > 0 {
+		portsValid := true
+		for _, p := range c.RequireHumanPorts {
+			if p < 1 || p > 65535 {
+				errs = append(errs, fmt.Errorf("REQUIRE_HUMAN_PORTS entry %d must be between 1 and 65535", p))
+				portsValid = false
+			}
+		}
+		if portsValid {
+			slices.Sort(c.RequireHumanPorts)
+			c.RequireHumanPorts = slices.Compact(c.RequireHumanPorts)
+		}
+	}
 
 	// Validity & Retention validation.
 	switch c.ValidityMode {
@@ -571,6 +613,11 @@ func (c *Config) Validate() error {
 	default:
 		errs = append(errs, fmt.Errorf("LLM_ERROR_FALLBACK %q must be deny or ask-human (allow is forbidden)", c.LLMErrorFallback))
 	}
+	switch c.PromptTrustMinForAutoAllow {
+	case PromptTrustMinVerified, PromptTrustMinUnverified:
+	default:
+		errs = append(errs, fmt.Errorf("PROMPT_TRUST_MIN_FOR_AUTO_ALLOW %q must be verified or unverified", c.PromptTrustMinForAutoAllow))
+	}
 	if c.LLMTimeout <= 0 {
 		errs = append(errs, fmt.Errorf("LLM_TIMEOUT %v must be > 0", c.LLMTimeout))
 	}
@@ -583,14 +630,22 @@ func (c *Config) Validate() error {
 		}
 	}
 	if c.ReviewMode == ReviewModeLLM {
-		if err := validateHTTPURL("LLM_BASE_URL", c.LLMBaseURL); err != nil {
+		if err := ValidateLLMBaseURL(c.LLMBaseURL, c.LLMAllowInsecureHTTP); err != nil {
 			errs = append(errs, err)
 		}
 		if strings.TrimSpace(c.LLMModel) == "" {
 			errs = append(errs, errors.New("LLM_MODEL is required when REVIEW_MODE=llm"))
 		}
+		// REVIEW_MODE=llm exposes the three-action reviewer contract (allow/deny/
+		// ask-human), so ask-human escalation must be able to reach a human:
+		// require at least one configured human notification provider regardless
+		// of LLM_ERROR_FALLBACK (PLAN.md 2.6/3.6/5.5, ADR 0016 §4). Mirrors the
+		// REVIEW_MODE=alert composition-root check in cmd/karinokagi.
+		if !c.HasHumanNotifier() {
+			errs = append(errs, errors.New("REVIEW_MODE=llm requires at least one configured human notification provider"))
+		}
 	} else if c.LLMBaseURL != "" {
-		if err := validateHTTPURL("LLM_BASE_URL", c.LLMBaseURL); err != nil {
+		if err := ValidateLLMBaseURL(c.LLMBaseURL, c.LLMAllowInsecureHTTP); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -825,15 +880,70 @@ func (c *Config) EffectiveLLMErrorFallback() LLMErrorFallback {
 	return LLMErrorFallbackDeny
 }
 
+// EffectivePromptTrustMinForAutoAllow returns PromptTrustMinUnverified ONLY
+// when explicitly configured; nil, empty, or unrecognized values fail closed
+// to PromptTrustMinVerified (ADR 0018).
+func (c *Config) EffectivePromptTrustMinForAutoAllow() PromptTrustMin {
+	if c != nil && c.PromptTrustMinForAutoAllow == PromptTrustMinUnverified {
+		return PromptTrustMinUnverified
+	}
+	return PromptTrustMinVerified
+}
+
+// RequiresHumanForFQDN reports whether host matches any configured
+// REQUIRE_HUMAN_FQDN_PATTERNS entry (where bare "*"/"**" matches all FQDNs).
+func (c *Config) RequiresHumanForFQDN(host string) bool {
+	if c == nil {
+		return false
+	}
+	for _, rawPattern := range c.RequireHumanFQDNPatterns {
+		if MatchesRequireHumanFQDNPattern(host, rawPattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// RequiresHumanForPort reports whether port is listed in REQUIRE_HUMAN_PORTS.
+func (c *Config) RequiresHumanForPort(port int32) bool {
+	return c != nil && slices.Contains(c.RequireHumanPorts, port)
+}
+
 // ResolveLLMSecurityPosture returns the operator security posture text from
-// LLMSecurityPostureFile (if configured) or LLMSecurityPosture.
+// LLMSecurityPostureFile (if configured) or LLMSecurityPosture. File reads
+// verify regular-file status before and after open and cap reads at 64 KiB.
 func (c *Config) ResolveLLMSecurityPosture() (string, error) {
-	if strings.TrimSpace(c.LLMSecurityPostureFile) != "" {
-		b, err := os.ReadFile(c.LLMSecurityPostureFile)
+	trimmed := strings.TrimSpace(c.LLMSecurityPostureFile)
+	if trimmed != "" {
+		info, err := os.Stat(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("stat LLM_SECURITY_POSTURE_FILE: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return "", errors.New("LLM_SECURITY_POSTURE_FILE must be a regular file")
+		}
+		f, err := os.Open(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("open LLM_SECURITY_POSTURE_FILE: %w", err)
+		}
+		defer func() {
+			_ = f.Close()
+		}()
+		finfo, err := f.Stat()
+		if err != nil {
+			return "", fmt.Errorf("stat open LLM_SECURITY_POSTURE_FILE: %w", err)
+		}
+		if !finfo.Mode().IsRegular() {
+			return "", errors.New("LLM_SECURITY_POSTURE_FILE must be a regular file")
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxLLMSecurityPostureBytes+1))
 		if err != nil {
 			return "", fmt.Errorf("read LLM_SECURITY_POSTURE_FILE: %w", err)
 		}
-		return strings.TrimSpace(string(b)), nil
+		if len(raw) > maxLLMSecurityPostureBytes {
+			return "", fmt.Errorf("LLM_SECURITY_POSTURE_FILE exceeds maximum size of %d bytes", maxLLMSecurityPostureBytes)
+		}
+		return strings.TrimSpace(string(raw)), nil
 	}
 	return strings.TrimSpace(c.LLMSecurityPosture), nil
 }
@@ -867,6 +977,9 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("authorized_subjects_count", len(c.AuthorizedSubjects)),
 		slog.Int64("token_expiration_seconds", c.TokenExpirationSeconds),
 		slog.Duration("attestation_ttl", c.AttestationTTL),
+		slog.Any("require_human_fqdn_patterns", c.RequireHumanFQDNPatterns),
+		slog.Any("require_human_ports", c.RequireHumanPorts),
+		slog.Bool("require_human_pod_destinations", c.RequireHumanPodDestinations),
 		slog.String("validity_mode", string(c.ValidityMode)),
 		slog.Duration("default_grant_ttl", c.DefaultGrantTTL),
 		slog.Duration("max_grant_ttl", c.MaxGrantTTL),
@@ -876,9 +989,11 @@ func (c *Config) LogValue() slog.Value {
 		slog.Int("deny_reason_presets_count", len(c.DenyReasonPresets)),
 		slog.String("llm_api_mode", string(c.LLMAPIMode)),
 		slog.String("llm_base_url", c.LLMBaseURL),
+		slog.Bool("llm_allow_insecure_http", c.LLMAllowInsecureHTTP),
 		slog.Any("llm_api_key", c.LLMAPIKey),
 		slog.String("llm_model", c.LLMModel),
 		slog.String("llm_error_fallback", string(c.LLMErrorFallback)),
+		slog.String("prompt_trust_min_for_auto_allow", string(c.PromptTrustMinForAutoAllow)),
 		slog.String("webhook_url", c.WebhookURL),
 		slog.Any("webhook_secret", c.WebhookSecret),
 		slog.String("ntfy_url", c.NtfyURL),
@@ -895,6 +1010,29 @@ func (c *Config) LogValue() slog.Value {
 		slog.Any("pushover_api_token", c.PushoverAPIToken),
 		slog.Any("pushover_user_key", c.PushoverUserKey),
 	)
+}
+
+// ValidateLLMBaseURL validates LLM_BASE_URL, requiring https:// unless
+// allowInsecureHTTP is explicitly true (ADR 0018).
+func ValidateLLMBaseURL(raw string, allowInsecureHTTP bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("LLM_BASE_URL must be a non-empty https:// URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("LLM_BASE_URL %q must be a valid URL with host", raw)
+	}
+	if allowInsecureHTTP {
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("LLM_BASE_URL %q must use http:// or https://", raw)
+		}
+		return nil
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("LLM_BASE_URL %q must use https:// (set LLM_ALLOW_INSECURE_HTTP=true to allow plaintext http://)", raw)
+	}
+	return nil
 }
 
 func validateHTTPURL(name, raw string) error {

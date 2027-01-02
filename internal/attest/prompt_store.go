@@ -2,14 +2,44 @@ package attest
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
+	"unicode"
 
 	"k8s.io/apimachinery/pkg/types"
 )
 
+var (
+	// ErrPromptStoreCapacity is returned by Put/PutWithTrust when the store is
+	// already at its configured maximum after purging expired entries. A live
+	// prompt belongs to an in-flight PendingReview NAR, so capacity exhaustion
+	// MUST fail closed instead of evicting live evidence (PLAN.md 3.7, ADR 0016).
+	ErrPromptStoreCapacity = errors.New("prompt store at capacity")
+
+	// ErrPromptStoreInvalidInput is returned by Put/PutWithTrust for empty
+	// narUID, prompts without visible content, non-positive ttl, or invalid
+	// prompt trust stamps. Nothing is stored for these inputs (fail-closed).
+	ErrPromptStoreInvalidInput = errors.New("prompt store invalid input")
+)
+
+// HasVisiblePromptContent reports whether s contains at least one rune that is
+// not NUL, Unicode line/paragraph separator (U+2028/U+2029), whitespace,
+// control, or Unicode Cf format character (ADR 0018).
+func HasVisiblePromptContent(s string) bool {
+	for _, r := range s {
+		if r == 0 || r == '\u2028' || r == '\u2029' ||
+			unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 type promptEntry struct {
 	prompt    string
+	trust     PromptTrust
 	expiresAt time.Time
 }
 
@@ -34,9 +64,9 @@ func WithPromptMaxEntries(n int) PromptStoreOption {
 	}
 }
 
-// PromptStore holds verified user prompts purely in RAM keyed by
-// NetworkAccessRequest UID while a request is in PendingReview.
-// Prompts are never logged or persisted to disk/Kubernetes objects.
+// PromptStore holds captured user prompts and their server-derived provenance
+// trust purely in RAM keyed by NetworkAccessRequest UID while a request is in
+// PendingReview. Prompts are never logged or persisted to disk/Kubernetes objects.
 type PromptStore struct {
 	mu         sync.Mutex
 	maxEntries int
@@ -81,11 +111,28 @@ func (s *PromptStore) StartJanitor(ctx context.Context, interval time.Duration) 
 	}()
 }
 
-// Put stores prompt in RAM for narUID until now+ttl. Empty narUID, empty
-// prompt, or non-positive ttl are ignored fail-closed.
-func (s *PromptStore) Put(narUID types.UID, prompt string, ttl time.Duration) {
-	if narUID == "" || prompt == "" || ttl <= 0 {
-		return
+// Put stores prompt in RAM for narUID until now+ttl with an empty (legacy)
+// trust stamp, delegating to PutWithTrust (never upgrading trust).
+func (s *PromptStore) Put(narUID types.UID, prompt string, ttl time.Duration) error {
+	return s.PutWithTrust(narUID, prompt, "", ttl)
+}
+
+// PutWithTrust stores prompt and its server-derived PromptTrust in RAM for
+// narUID until now+ttl, returning a typed error on fail-closed rejection.
+// Empty narUID, prompts lacking visible content, non-positive ttl,
+// PromptTrustMissing, or any non-empty trust outside {Unverified, Verified}
+// return ErrPromptStoreInvalidInput with nothing stored. At capacity the store
+// FIRST purges expired entries and THEN returns ErrPromptStoreCapacity without
+// storing anything: it NEVER evicts an unexpired entry, because a live prompt
+// belongs to an in-flight PendingReview NAR (PLAN.md 3.7, ADR 0016, ADR 0018).
+func (s *PromptStore) PutWithTrust(narUID types.UID, prompt string, trust PromptTrust, ttl time.Duration) error {
+	if narUID == "" || !HasVisiblePromptContent(prompt) || ttl <= 0 {
+		return ErrPromptStoreInvalidInput
+	}
+	switch trust {
+	case "", PromptTrustUnverified, PromptTrustVerified:
+	default:
+		return ErrPromptStoreInvalidInput
 	}
 
 	s.mu.Lock()
@@ -95,30 +142,29 @@ func (s *PromptStore) Put(narUID types.UID, prompt string, ttl time.Duration) {
 	s.purgeExpiredLocked(now)
 
 	if _, exists := s.entries[narUID]; !exists && len(s.entries) >= s.maxEntries {
-		// Evict the entry expiring soonest to stay bounded.
-		var oldestUID types.UID
-		var oldestExp time.Time
-		for uid, e := range s.entries {
-			if oldestUID == "" || e.expiresAt.Before(oldestExp) {
-				oldestUID = uid
-				oldestExp = e.expiresAt
-			}
-		}
-		if oldestUID != "" {
-			delete(s.entries, oldestUID)
-		}
+		// Fail closed: never evict live evidence to admit a newcomer.
+		return ErrPromptStoreCapacity
 	}
 
 	s.entries[narUID] = promptEntry{
 		prompt:    prompt,
+		trust:     trust,
 		expiresAt: now.Add(ttl),
 	}
+	return nil
 }
 
 // Get returns the in-memory prompt for narUID if present and unexpired.
 func (s *PromptStore) Get(narUID types.UID) (string, bool) {
+	prompt, _, ok := s.GetWithTrust(narUID)
+	return prompt, ok
+}
+
+// GetWithTrust returns the in-memory prompt and its stored PromptTrust for
+// narUID if present and unexpired.
+func (s *PromptStore) GetWithTrust(narUID types.UID) (string, PromptTrust, bool) {
 	if narUID == "" {
-		return "", false
+		return "", "", false
 	}
 
 	s.mu.Lock()
@@ -126,13 +172,14 @@ func (s *PromptStore) Get(narUID types.UID) (string, bool) {
 
 	entry, ok := s.entries[narUID]
 	if !ok {
-		return "", false
+		return "", "", false
 	}
 	if !entry.expiresAt.After(s.now()) {
+		entry.prompt = ""
 		delete(s.entries, narUID)
-		return "", false
+		return "", "", false
 	}
-	return entry.prompt, true
+	return entry.prompt, entry.trust, true
 }
 
 // Delete immediately wipes the in-memory prompt for narUID.

@@ -232,8 +232,8 @@ func TestE2E_AdmissionVAPAndCrossReplicaHumanAlertFlow_Cilium(t *testing.T) {
 	if got := cardResp.Header.Get("Cache-Control"); got != "no-store" {
 		t.Errorf("Cache-Control = %q, want no-store", got)
 	}
-	if !strings.Contains(cardHTML, "Verified User Prompt") || !strings.Contains(cardHTML, userPrompt) {
-		t.Errorf("expected HTML review card on Replica A to render cross-replica verified user_prompt")
+	if !strings.Contains(cardHTML, "Captured User Prompt (Unverified — In-Pod Hook)") || !strings.Contains(cardHTML, userPrompt) {
+		t.Errorf("expected HTML review card on Replica A to render cross-replica unverified captured user_prompt")
 	}
 
 	// 5. Human submits POST /api/v1/reviews/{ns}/{nar}/decide on Replica A (action=allow).
@@ -388,10 +388,12 @@ func TestE2E_AdmissionVAPAndCrossReplicaHumanAlertFlow_Cilium(t *testing.T) {
 func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 	t.Run("chat_completions_allow_deny_and_pod_termination", func(t *testing.T) {
 		const (
-			llmAPIKey  = "sk-e2e-chat-completions-secret-4410"
-			userPrompt = "Pull package index from pypi.org (chat-secret-prompt-112)"
+			llmAPIKey     = "sk-e2e-chat-completions-secret-4410"
+			webhookSecret = "whsec-e2e-chat-completions-secret-4411"
+			userPrompt    = "Pull package index from pypi.org (chat-secret-prompt-112)"
 		)
 		mockLLM := newE2EMockLLM(t, llmAPIKey)
+		mockWebhook := newE2EMockWebhook(t, webhookSecret)
 
 		cluster := newE2ECluster(t, e2eClusterOptions{
 			configureCfg: func(cfg *config.Config) {
@@ -400,9 +402,12 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMAPIMode = config.LLMAPIModeChatCompletions
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 				cfg.LLMModel = "e2e-reviewer-v1"
 				cfg.ValidityMode = config.ValidityModeTTL
+				cfg.WebhookURL = mockWebhook.server.URL
+				cfg.WebhookSecret = logging.NewSecret(webhookSecret)
 			},
 		})
 		podA := cluster.RegisterEnrolledPod("agent-cnp-a", e2ePodAToken, "")
@@ -424,12 +429,18 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 		if allowRes.Action != "allow" {
 			t.Fatalf("expected LLM allow, got %+v", allowRes)
 		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodeTaskCorroborated); allowRes.Justification != want {
+			t.Errorf("allow justification = %q, want static %q", allowRes.Justification, want)
+		}
 		pathSeen, promptSeen := mockLLM.LastRequest()
 		if pathSeen != "/v1/chat/completions" {
 			t.Errorf("expected /v1/chat/completions call, got %q", pathSeen)
 		}
-		if !strings.Contains(promptSeen, "<verified_user_prompt>") || !strings.Contains(promptSeen, userPrompt) {
-			t.Errorf("expected LLM input to carry delimiter-isolated <verified_user_prompt>")
+		if !strings.Contains(promptSeen, "<captured_user_prompt>") || !strings.Contains(promptSeen, userPrompt) {
+			t.Errorf("expected LLM input to carry delimiter-isolated <captured_user_prompt>")
+		}
+		if strings.Contains(promptSeen, "Query PyPI metadata for requested dependency") || strings.Contains(promptSeen, "untrusted_agent_justification") {
+			t.Errorf("SECURITY VIOLATION: LLM input must quarantine Spec.Justification (ADR 0017)")
 		}
 
 		var nar v1alpha1.NetworkAccessRequest
@@ -460,6 +471,9 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 		))
 		if denyRes.Action != "deny" {
 			t.Fatalf("expected LLM deny, got %+v", denyRes)
+		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodePolicyViolation); denyRes.Justification != want {
+			t.Errorf("deny justification = %q, want static %q", denyRes.Justification, want)
 		}
 
 		listDeniedArgs := map[string]any{"limit": 10}
@@ -524,7 +538,10 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 			t.Fatalf("expected HTTP 403 for terminated Pod attestation, got %d", httpResp.StatusCode)
 		}
 
-		cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey)
+		if got := mockWebhook.AlertCount(); got != 0 {
+			t.Fatalf("expected 0 webhook alerts for non-escalating LLM flow, got %d", got)
+		}
+		cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey, webhookSecret)
 	})
 
 	t.Run("responses_api_and_ask_human_discord_gateway_modal", func(t *testing.T) {
@@ -550,6 +567,7 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMAPIMode = config.LLMAPIModeResponses
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 				cfg.LLMModel = "e2e-responses-v1"
 				cfg.ValidityMode = config.ValidityModeTTL
@@ -602,6 +620,15 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 		if strings.Contains(string(postedJSON), userPrompt) {
 			t.Fatal("SECURITY VIOLATION: Discord alert payload leaked user_prompt")
 		}
+		if !strings.Contains(string(postedJSON), "Need external mirror endpoint") {
+			t.Errorf("expected Discord alert to still display Spec.Justification for human operator review: %s", string(postedJSON))
+		}
+		if strings.Contains(string(postedJSON), "Ambiguous third-party destination; requires operator sign-off.") {
+			t.Errorf("SECURITY VIOLATION: Discord alert echoed raw model justification instead of static reason_code text")
+		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodeAmbiguousTaskOrEvidence); !strings.Contains(string(postedJSON), want) {
+			t.Errorf("expected Discord alert to carry static escalation reason %q, got %s", want, string(postedJSON))
+		}
 
 		// Find the PendingReview NAR UID from the cluster store.
 		var pendingNAR v1alpha1.NetworkAccessRequest
@@ -618,6 +645,9 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 			}
 			return false
 		})
+		if want := llm.StaticReasonForCode(llm.ReasonCodeAmbiguousTaskOrEvidence); pendingNAR.Status.LLMEscalationReason != want {
+			t.Errorf("pendingNAR.Status.LLMEscalationReason = %q, want static %q", pendingNAR.Status.LLMEscalationReason, want)
+		}
 
 		// 2a. Unauthorized Discord user clicks Approve -> rejected with ephemeral error.
 		mockDiscord.SendInteraction(2, map[string]any{
@@ -724,11 +754,13 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 // and rendering a real networking.k8s.io/v1 NetworkPolicy.
 func TestE2E_DeterministicValidationGuardrailsAndCGNAT_Kubernetes(t *testing.T) {
 	const (
-		llmAPIKey  = "sk-e2e-k8s-guardrail-secret-1234"
-		userPrompt = "Connect to Tailscale CGNAT peer 100.64.0.1 (guardrail-secret-556)"
+		llmAPIKey     = "sk-e2e-k8s-guardrail-secret-1234"
+		webhookSecret = "whsec-e2e-k8s-guardrail-secret-1235"
+		userPrompt    = "Connect to Tailscale CGNAT peer 100.64.0.1 (guardrail-secret-556)"
 	)
 	mockLLM := newE2EMockLLM(t, llmAPIKey)
 	mockLLM.SetNext(llm.ActionAllow, "Approved CGNAT egress.")
+	mockWebhook := newE2EMockWebhook(t, webhookSecret)
 
 	cluster := newE2ECluster(t, e2eClusterOptions{
 		configureCfg: func(cfg *config.Config) {
@@ -736,9 +768,12 @@ func TestE2E_DeterministicValidationGuardrailsAndCGNAT_Kubernetes(t *testing.T) 
 			cfg.ReviewMode = config.ReviewModeLLM
 			cfg.LLMAPIMode = config.LLMAPIModeChatCompletions
 			cfg.LLMBaseURL = mockLLM.BaseURL()
+			cfg.LLMAllowInsecureHTTP = true
 			cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 			cfg.LLMModel = "e2e-guardrail-v1"
 			cfg.ValidityMode = config.ValidityModeTTL
+			cfg.WebhookURL = mockWebhook.server.URL
+			cfg.WebhookSecret = logging.NewSecret(webhookSecret)
 		},
 	})
 	_ = cluster.RegisterEnrolledPod("agent-k8s-a", e2ePodAToken, "")
@@ -836,7 +871,10 @@ func TestE2E_DeterministicValidationGuardrailsAndCGNAT_Kubernetes(t *testing.T) 
 		t.Fatalf("unexpected CGNAT NetworkPolicy egress spec: %+v", np.Spec.Egress)
 	}
 
-	cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey)
+	if got := mockWebhook.AlertCount(); got != 0 {
+		t.Fatalf("expected 0 webhook alerts for non-escalating guardrail/CGNAT LLM flow, got %d", got)
+	}
+	cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey, webhookSecret)
 }
 
 // TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC proves Scenario 4:
@@ -894,15 +932,20 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 	}
 
 	t.Run("turn_mode_sibling_session_isolation", func(t *testing.T) {
+		const webhookSecret = "whsec-e2e-turn-secret-9201"
 		mockLLM := newE2EMockLLM(t, "sk-turn-secret")
+		mockWebhook := newE2EMockWebhook(t, webhookSecret)
 		cluster := newE2ECluster(t, e2eClusterOptions{
 			configureCfg: func(cfg *config.Config) {
 				cfg.NetworkPolicyKind = config.PolicyKindKubernetes
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret("sk-turn-secret")
 				cfg.LLMModel = "e2e-turn"
 				cfg.ValidityMode = config.ValidityModeTurn
+				cfg.WebhookURL = mockWebhook.server.URL
+				cfg.WebhookSecret = logging.NewSecret(webhookSecret)
 			},
 		})
 		_ = cluster.RegisterEnrolledPod("agent-turn", e2ePodAToken, "")
@@ -940,19 +983,27 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 		if checkNAR2.Status.Phase != v1alpha1.PhaseApproved || !checkNAR2.Status.PolicyApplied {
 			t.Fatalf("expected sibling Session 2 to remain Approved & applied, got %+v", checkNAR2.Status)
 		}
-		cluster.AssertNoSecretOrPromptLeakage("sk-turn-secret", "Allow 1.1.1.1/32", "Allow 1.0.0.1/32")
+		if got := mockWebhook.AlertCount(); got != 0 {
+			t.Fatalf("expected 0 webhook alerts for non-escalating turn-mode LLM flow, got %d", got)
+		}
+		cluster.AssertNoSecretOrPromptLeakage("sk-turn-secret", webhookSecret, "Allow 1.1.1.1/32", "Allow 1.0.0.1/32")
 	})
 
 	t.Run("session_mode_revocation", func(t *testing.T) {
+		const webhookSecret = "whsec-e2e-sess-secret-9701"
 		mockLLM := newE2EMockLLM(t, "sk-sess-secret")
+		mockWebhook := newE2EMockWebhook(t, webhookSecret)
 		cluster := newE2ECluster(t, e2eClusterOptions{
 			configureCfg: func(cfg *config.Config) {
 				cfg.NetworkPolicyKind = config.PolicyKindKubernetes
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret("sk-sess-secret")
 				cfg.LLMModel = "e2e-session"
 				cfg.ValidityMode = config.ValidityModeSession
+				cfg.WebhookURL = mockWebhook.server.URL
+				cfg.WebhookSecret = logging.NewSecret(webhookSecret)
 			},
 		})
 		_ = cluster.RegisterEnrolledPod("agent-sess", e2ePodAToken, "")
@@ -980,22 +1031,30 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 		if err := cluster.k8s.Get(context.Background(), client.ObjectKey{Namespace: e2eAgentNS, Name: np3}, &checkNP); err != nil {
 			t.Fatalf("sibling Session 3 NetworkPolicy must remain active: %v", err)
 		}
-		cluster.AssertNoSecretOrPromptLeakage("sk-sess-secret", "Allow 8.8.8.8/32", "Allow 8.8.4.4/32")
+		if got := mockWebhook.AlertCount(); got != 0 {
+			t.Fatalf("expected 0 webhook alerts for non-escalating session-mode LLM flow, got %d", got)
+		}
+		cluster.AssertNoSecretOrPromptLeakage("sk-sess-secret", webhookSecret, "Allow 8.8.8.8/32", "Allow 8.8.4.4/32")
 	})
 
 	t.Run("ttl_expiry_manual_revoke_and_audit_retention_gc", func(t *testing.T) {
+		const webhookSecret = "whsec-e2e-ttl-secret-1011"
 		mockLLM := newE2EMockLLM(t, "sk-ttl-secret")
+		mockWebhook := newE2EMockWebhook(t, webhookSecret)
 		cluster := newE2ECluster(t, e2eClusterOptions{
 			configureCfg: func(cfg *config.Config) {
 				cfg.NetworkPolicyKind = config.PolicyKindKubernetes
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret("sk-ttl-secret")
 				cfg.LLMModel = "e2e-ttl"
 				cfg.ValidityMode = config.ValidityModeTTL
 				cfg.DefaultGrantTTL = 5 * time.Minute
 				cfg.MaxGrantTTL = 15 * time.Minute
 				cfg.AuditRetention = 2 * time.Hour
+				cfg.WebhookURL = mockWebhook.server.URL
+				cfg.WebhookSecret = logging.NewSecret(webhookSecret)
 			},
 		})
 		_ = cluster.RegisterEnrolledPod("agent-ttl", e2ePodAToken, "")
@@ -1050,7 +1109,10 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 		if err := cluster.k8s.Get(context.Background(), client.ObjectKey{Namespace: e2eAgentNS, Name: narRev}, &expiredNAR); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected narRev GC'd after AUDIT_RETENTION, got err=%v", err)
 		}
-		cluster.AssertNoSecretOrPromptLeakage("sk-ttl-secret", "Allow 9.9.9.9/32", "Allow 149.112.112.112/32")
+		if got := mockWebhook.AlertCount(); got != 0 {
+			t.Fatalf("expected 0 webhook alerts for non-escalating TTL LLM flow, got %d", got)
+		}
+		cluster.AssertNoSecretOrPromptLeakage("sk-ttl-secret", webhookSecret, "Allow 9.9.9.9/32", "Allow 149.112.112.112/32")
 	})
 
 	t.Run("review_timeout_auto_denies_and_wipes_ram_prompt", func(t *testing.T) {
@@ -1126,9 +1188,10 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 // cross-replica attestation pop, LLM prompt receipt, and turn-end cleanup.
 func TestE2E_HarnessHookScriptCrossReplicaIntegration(t *testing.T) {
 	const (
-		llmAPIKey  = "sk-e2e-hook-secret-8890"
-		userPrompt = "Inspect Go 1.27 release notes on api.github.com (hook-secret-prompt-442)"
-		sessionID  = "hook-sess-e2e-1"
+		llmAPIKey     = "sk-e2e-hook-secret-8890"
+		webhookSecret = "whsec-e2e-hook-secret-8891"
+		userPrompt    = "Inspect Go 1.27 release notes on api.github.com (hook-secret-prompt-442)"
+		sessionID     = "hook-sess-e2e-1"
 	)
 
 	hookScript, err := filepath.Abs(filepath.Join("..", "..", "deploy", "hooks", "karinokagi-hook.sh"))
@@ -1141,15 +1204,19 @@ func TestE2E_HarnessHookScriptCrossReplicaIntegration(t *testing.T) {
 
 	mockLLM := newE2EMockLLM(t, llmAPIKey)
 	mockLLM.SetNext(llm.ActionAllow, "Hook-attested user prompt explicitly authorizes api.github.com.")
+	mockWebhook := newE2EMockWebhook(t, webhookSecret)
 
 	cluster := newE2ECluster(t, e2eClusterOptions{
 		configureCfg: func(cfg *config.Config) {
 			cfg.NetworkPolicyKind = config.PolicyKindCilium
 			cfg.ReviewMode = config.ReviewModeLLM
 			cfg.LLMBaseURL = mockLLM.BaseURL()
+			cfg.LLMAllowInsecureHTTP = true
 			cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 			cfg.LLMModel = "e2e-hook-v1"
 			cfg.ValidityMode = config.ValidityModeTurn
+			cfg.WebhookURL = mockWebhook.server.URL
+			cfg.WebhookSecret = logging.NewSecret(webhookSecret)
 		},
 	})
 	_ = cluster.RegisterEnrolledPod("agent-hook-a", e2ePodAToken, "")
@@ -1266,6 +1333,304 @@ func TestE2E_HarnessHookScriptCrossReplicaIntegration(t *testing.T) {
 		t.Fatalf("expected Revoked(turn_ended), got phase=%s reason=%s", nar.Status.Phase, nar.Status.TerminationReason)
 	}
 
+	if got := mockWebhook.AlertCount(); got != 0 {
+		t.Fatalf("expected 0 webhook alerts for non-escalating hook LLM flow, got %d", got)
+	}
 	// Verify no hook/prompt/secret leakage in structured slog or CRs.
-	cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey)
+	cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey, webhookSecret)
+}
+
+// TestE2E_DeterministicHumanGatesAndPromptTrustPolicy_Cilium proves ADR 0018
+// end-to-end across 2 Active-Active replicas, TLS 1.3 :8444 peer mesh, signed
+// webhooks, and honest-provenance HTML review cards:
+//  1. REQUIRE_HUMAN_FQDN_PATTERNS escalates matching LLM ActionAllow to human
+//     review (operator_policy_requires_human), preserves terminal LLM denials,
+//     and allows non-matching requests automatically.
+//  2. PROMPT_TRUST_MIN_FOR_AUTO_ALLOW=verified escalates in-pod hook LLM
+//     ActionAllow (PromptTrustUnverified) to human review
+//     (prompt_trust_insufficient), completing cleanly on human approval across
+//     replicas with zero prompt/secret leakage.
+func TestE2E_DeterministicHumanGatesAndPromptTrustPolicy_Cilium(t *testing.T) {
+	t.Run("require_human_fqdn_patterns_escalates_allow_and_preserves_deny", func(t *testing.T) {
+		const (
+			llmAPIKey     = "sk-e2e-adr0018-gates-secret-5101"
+			webhookSecret = "whsec-e2e-adr0018-gates-secret-5102"
+			userPrompt    = "Query quarterly report from ledger.finance.example (gates-secret-prompt-5103)"
+		)
+		mockLLM := newE2EMockLLM(t, llmAPIKey)
+		mockWebhook := newE2EMockWebhook(t, webhookSecret)
+
+		cluster := newE2ECluster(t, e2eClusterOptions{
+			configureCfg: func(cfg *config.Config) {
+				cfg.NetworkPolicyKind = config.PolicyKindCilium
+				cfg.ReviewMode = config.ReviewModeLLM
+				cfg.LLMAPIMode = config.LLMAPIModeChatCompletions
+				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
+				cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
+				cfg.LLMModel = "e2e-adr0018-gates"
+				cfg.ValidityMode = config.ValidityModeTTL
+				cfg.PromptTrustMinForAutoAllow = config.PromptTrustMinUnverified
+				cfg.RequireHumanFQDNPatterns = []string{"*.finance.example"}
+				cfg.RequireHumanPorts = []int32{22}
+				cfg.WebhookURL = mockWebhook.server.URL
+				cfg.WebhookSecret = logging.NewSecret(webhookSecret)
+			},
+		})
+		_ = cluster.RegisterEnrolledPod("agent-adr0018-gates", e2ePodAToken, "")
+		mcpSessionB := cluster.ConnectMCP(cluster.replicaB)
+
+		// 1. Matching FQDN ledger.finance.example:443 with LLM ActionAllow ->
+		//    deterministic escalation (operator_policy_requires_human), signed
+		//    webhook fires, human views honest card on Replica A over :8444
+		//    and approves -> Replica B returns allow + CiliumNetworkPolicy applied.
+		mockLLM.SetNext(llm.ActionAllow, "Matches captured user prompt for finance ledger.")
+		financeArgs := map[string]any{
+			"justification": "Query finance ledger over HTTPS",
+			"duration":      "10m",
+			"destination":   map[string]any{"fqdn": map[string]any{"hostnames": []string{"ledger.finance.example"}}},
+			"ports":         []map[string]any{{"port": 443, "protocol": "TCP"}},
+		}
+		attFinance := cluster.Attest(cluster.replicaA, e2ePodAToken, "sess-gates-1", attest.ToolRequestNetworkAccess, financeArgs, userPrompt)
+		financeDone := callMCPToolAsync(cluster.ctx, mcpSessionB, attest.ToolRequestNetworkAccess, marshalArgsWithAttestID(t, financeArgs, attFinance))
+
+		whAlert := mockWebhook.WaitForAlert(t, 10*time.Second)
+		mockWebhook.AssertAllValidAndNoPrompt(t, userPrompt)
+
+		var pendingNAR v1alpha1.NetworkAccessRequest
+		if err := cluster.k8s.Get(context.Background(), client.ObjectKey{Namespace: whAlert.Namespace, Name: whAlert.Name}, &pendingNAR); err != nil {
+			t.Fatalf("get pending finance NAR: %v", err)
+		}
+		if pendingNAR.Status.Phase != v1alpha1.PhasePendingReview {
+			t.Fatalf("expected PhasePendingReview, got %q", pendingNAR.Status.Phase)
+		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodeOperatorPolicyRequiresHuman); pendingNAR.Status.LLMEscalationReason != want {
+			t.Fatalf("LLMEscalationReason = %q, want %q", pendingNAR.Status.LLMEscalationReason, want)
+		}
+
+		// Human fetches GET /review/{ns}/{name} on Replica A (fetches prompt + trust from Replica B over :8444).
+		cardReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, whAlert.ReviewCardURL, nil)
+		if err != nil {
+			t.Fatalf("build review card request: %v", err)
+		}
+		cardResp, err := cluster.httpClient.Do(cardReq)
+		if err != nil {
+			t.Fatalf("GET review card on Replica A: %v", err)
+		}
+		cardHTMLBytes, _ := io.ReadAll(cardResp.Body)
+		_ = cardResp.Body.Close()
+		cardHTML := string(cardHTMLBytes)
+		if cardResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET review card returned HTTP %d: %s", cardResp.StatusCode, cardHTML)
+		}
+		if !strings.Contains(cardHTML, "Captured User Prompt (Unverified — In-Pod Hook)") || !strings.Contains(cardHTML, userPrompt) {
+			t.Fatalf("expected honest unverified provenance heading and prompt on review card")
+		}
+		if strings.Contains(cardHTML, "Verified User Prompt") {
+			t.Fatalf("SECURITY VIOLATION: review card must never display 'Verified User Prompt'")
+		}
+
+		// Human submits POST /decide action=allow on Replica A.
+		form := url.Values{
+			"token":    {whAlert.CallbackToken},
+			"reviewer": {"web"},
+			"action":   {"allow"},
+		}
+		decideReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, whAlert.DecideAPIURL, strings.NewReader(form.Encode()))
+		if err != nil {
+			t.Fatalf("build decide request: %v", err)
+		}
+		decideReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		decideResp, err := cluster.httpClient.Do(decideReq)
+		if err != nil {
+			t.Fatalf("POST decide on Replica A: %v", err)
+		}
+		decideBody, _ := io.ReadAll(decideResp.Body)
+		_ = decideResp.Body.Close()
+		if decideResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST decide returned HTTP %d: %s", decideResp.StatusCode, string(decideBody))
+		}
+
+		var financeOutcome mcpCallOutcome
+		select {
+		case financeOutcome = <-financeDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Replica B /mcp after human approval")
+		}
+		if financeOutcome.err != nil {
+			t.Fatalf("Replica B /mcp error: %v", financeOutcome.err)
+		}
+		financeOut := decodeToolResultJSON[mcpserver.RequestNetworkAccessResult](t, financeOutcome.res)
+		if financeOut.Action != "allow" || financeOut.RequestID != whAlert.Name {
+			t.Fatalf("expected allow for %s, got %+v", whAlert.Name, financeOut)
+		}
+		var financeCNP ciliumv2.CiliumNetworkPolicy
+		if err := cluster.k8s.Get(context.Background(), client.ObjectKey{Namespace: e2eAgentNS, Name: policy.PolicyName(&pendingNAR)}, &financeCNP); err != nil {
+			t.Fatalf("expected CiliumNetworkPolicy applied after human approval: %v", err)
+		}
+
+		// 2. Matching FQDN ledger.finance.example:443 with LLM ActionDeny ->
+		//    stays terminal deny (must NOT escalate or send a second alert).
+		mockLLM.SetNext(llm.ActionDeny, "Policy violation on finance ledger.")
+		attDeny := cluster.Attest(cluster.replicaA, e2ePodAToken, "sess-gates-1", attest.ToolRequestNetworkAccess, financeArgs, userPrompt)
+		denyOut := decodeToolResultJSON[mcpserver.RequestNetworkAccessResult](t, callMCPToolRaw(
+			t, cluster.ctx, mcpSessionB, attest.ToolRequestNetworkAccess, marshalArgsWithAttestID(t, financeArgs, attDeny),
+		))
+		if denyOut.Action != "deny" {
+			t.Fatalf("expected terminal deny when LLM denies matching REQUIRE_HUMAN FQDN, got %+v", denyOut)
+		}
+		if got := mockWebhook.AlertCount(); got != 1 {
+			t.Fatalf("expected webhook alert count to remain 1 after terminal LLM deny, got %d", got)
+		}
+
+		// 3. Non-matching FQDN docs.example:443 with LLM ActionAllow ->
+		//    auto-allowed immediately without human escalation.
+		mockLLM.SetNext(llm.ActionAllow, "Corroborated docs lookup.")
+		docsArgs := map[string]any{
+			"justification": "Fetch docs from docs.example",
+			"duration":      "10m",
+			"destination":   map[string]any{"fqdn": map[string]any{"hostnames": []string{"docs.example"}}},
+			"ports":         []map[string]any{{"port": 443, "protocol": "TCP"}},
+		}
+		attDocs := cluster.Attest(cluster.replicaA, e2ePodAToken, "sess-gates-1", attest.ToolRequestNetworkAccess, docsArgs, userPrompt)
+		docsOut := decodeToolResultJSON[mcpserver.RequestNetworkAccessResult](t, callMCPToolRaw(
+			t, cluster.ctx, mcpSessionB, attest.ToolRequestNetworkAccess, marshalArgsWithAttestID(t, docsArgs, attDocs),
+		))
+		if docsOut.Action != "allow" {
+			t.Fatalf("expected non-matching docs.example to auto-allow, got %+v", docsOut)
+		}
+		if got := mockWebhook.AlertCount(); got != 1 {
+			t.Fatalf("expected webhook alert count to remain 1 after auto-allowed docs.example, got %d", got)
+		}
+
+		waitForCondition(t, 5*time.Second, "RAM prompt wiped across both replicas", func() bool {
+			_, inA := cluster.replicaA.promptStore.Get(pendingNAR.UID)
+			_, inB := cluster.replicaB.promptStore.Get(pendingNAR.UID)
+			return !inA && !inB
+		})
+		cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey, webhookSecret, whAlert.CallbackToken)
+	})
+
+	t.Run("prompt_trust_min_verified_escalates_in_pod_hook_allow", func(t *testing.T) {
+		const (
+			llmAPIKey     = "sk-e2e-adr0018-trust-secret-5201"
+			webhookSecret = "whsec-e2e-adr0018-trust-secret-5202"
+			userPrompt    = "Fetch release metadata from docs.example (trust-secret-prompt-5203)"
+		)
+		mockLLM := newE2EMockLLM(t, llmAPIKey)
+		mockWebhook := newE2EMockWebhook(t, webhookSecret)
+
+		cluster := newE2ECluster(t, e2eClusterOptions{
+			configureCfg: func(cfg *config.Config) {
+				cfg.NetworkPolicyKind = config.PolicyKindCilium
+				cfg.ReviewMode = config.ReviewModeLLM
+				cfg.LLMAPIMode = config.LLMAPIModeChatCompletions
+				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
+				cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
+				cfg.LLMModel = "e2e-adr0018-trust"
+				cfg.ValidityMode = config.ValidityModeTTL
+				cfg.PromptTrustMinForAutoAllow = config.PromptTrustMinVerified
+				cfg.WebhookURL = mockWebhook.server.URL
+				cfg.WebhookSecret = logging.NewSecret(webhookSecret)
+			},
+		})
+		_ = cluster.RegisterEnrolledPod("agent-adr0018-trust", e2ePodAToken, "")
+		mcpSessionB := cluster.ConnectMCP(cluster.replicaB)
+
+		// In-pod hook attests on Replica A (stamps PromptTrustUnverified), calls
+		// /mcp on Replica B while mockLLM returns ActionAllow. Under
+		// PROMPT_TRUST_MIN_FOR_AUTO_ALLOW=verified, ActionAllow MUST escalate to
+		// PendingReview with ReasonCodePromptTrustInsufficient.
+		mockLLM.SetNext(llm.ActionAllow, "Corroborated docs request.")
+		reqArgs := map[string]any{
+			"justification": "Fetch docs from docs.example",
+			"duration":      "10m",
+			"destination":   map[string]any{"fqdn": map[string]any{"hostnames": []string{"docs.example"}}},
+			"ports":         []map[string]any{{"port": 443, "protocol": "TCP"}},
+		}
+		attID := cluster.Attest(cluster.replicaA, e2ePodAToken, "sess-trust-1", attest.ToolRequestNetworkAccess, reqArgs, userPrompt)
+		mcpDone := callMCPToolAsync(cluster.ctx, mcpSessionB, attest.ToolRequestNetworkAccess, marshalArgsWithAttestID(t, reqArgs, attID))
+
+		whAlert := mockWebhook.WaitForAlert(t, 10*time.Second)
+		mockWebhook.AssertAllValidAndNoPrompt(t, userPrompt)
+
+		var pendingNAR v1alpha1.NetworkAccessRequest
+		if err := cluster.k8s.Get(context.Background(), client.ObjectKey{Namespace: whAlert.Namespace, Name: whAlert.Name}, &pendingNAR); err != nil {
+			t.Fatalf("get pending trust NAR: %v", err)
+		}
+		if pendingNAR.Status.Phase != v1alpha1.PhasePendingReview {
+			t.Fatalf("expected PhasePendingReview, got %q", pendingNAR.Status.Phase)
+		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodePromptTrustInsufficient); pendingNAR.Status.LLMEscalationReason != want {
+			t.Fatalf("LLMEscalationReason = %q, want %q", pendingNAR.Status.LLMEscalationReason, want)
+		}
+
+		// Human inspects card on Replica A and approves.
+		cardReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, whAlert.ReviewCardURL, nil)
+		if err != nil {
+			t.Fatalf("build review card request: %v", err)
+		}
+		cardResp, err := cluster.httpClient.Do(cardReq)
+		if err != nil {
+			t.Fatalf("GET review card on Replica A: %v", err)
+		}
+		cardHTMLBytes, _ := io.ReadAll(cardResp.Body)
+		_ = cardResp.Body.Close()
+		cardHTML := string(cardHTMLBytes)
+		if cardResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET review card returned HTTP %d: %s", cardResp.StatusCode, cardHTML)
+		}
+		if !strings.Contains(cardHTML, "Captured User Prompt (Unverified — In-Pod Hook)") || !strings.Contains(cardHTML, userPrompt) {
+			t.Fatalf("expected honest unverified provenance heading and prompt on review card")
+		}
+		if strings.Contains(cardHTML, "Verified User Prompt") {
+			t.Fatalf("SECURITY VIOLATION: review card must never display 'Verified User Prompt'")
+		}
+
+		form := url.Values{
+			"token":    {whAlert.CallbackToken},
+			"reviewer": {"web"},
+			"action":   {"allow"},
+		}
+		decideReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, whAlert.DecideAPIURL, strings.NewReader(form.Encode()))
+		if err != nil {
+			t.Fatalf("build decide request: %v", err)
+		}
+		decideReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		decideResp, err := cluster.httpClient.Do(decideReq)
+		if err != nil {
+			t.Fatalf("POST decide on Replica A: %v", err)
+		}
+		decideBody, _ := io.ReadAll(decideResp.Body)
+		_ = decideResp.Body.Close()
+		if decideResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST decide returned HTTP %d: %s", decideResp.StatusCode, string(decideBody))
+		}
+
+		var mcpOutcome mcpCallOutcome
+		select {
+		case mcpOutcome = <-mcpDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Replica B /mcp after human approval")
+		}
+		if mcpOutcome.err != nil {
+			t.Fatalf("Replica B /mcp error: %v", mcpOutcome.err)
+		}
+		allowOut := decodeToolResultJSON[mcpserver.RequestNetworkAccessResult](t, mcpOutcome.res)
+		if allowOut.Action != "allow" || allowOut.RequestID != whAlert.Name {
+			t.Fatalf("expected allow for %s, got %+v", whAlert.Name, allowOut)
+		}
+		var cnp ciliumv2.CiliumNetworkPolicy
+		if err := cluster.k8s.Get(context.Background(), client.ObjectKey{Namespace: e2eAgentNS, Name: policy.PolicyName(&pendingNAR)}, &cnp); err != nil {
+			t.Fatalf("expected CiliumNetworkPolicy applied after human approval: %v", err)
+		}
+
+		waitForCondition(t, 5*time.Second, "RAM prompt wiped across both replicas", func() bool {
+			_, inA := cluster.replicaA.promptStore.Get(pendingNAR.UID)
+			_, inB := cluster.replicaB.promptStore.Get(pendingNAR.UID)
+			return !inA && !inB
+		})
+		cluster.AssertNoSecretOrPromptLeakage(userPrompt, llmAPIKey, webhookSecret, whAlert.CallbackToken)
+	})
 }

@@ -636,6 +636,13 @@ func WireManager(ctx context.Context, cfg *config.Config, logger *slog.Logger, m
 	if cfg.ReviewMode == config.ReviewModeAlert && notif == nil {
 		return errors.New("REVIEW_MODE=alert requires at least one active human notification provider")
 	}
+	// REVIEW_MODE=llm exposes the three-action reviewer contract (allow/deny/
+	// ask-human): an ask-human that cannot reach a human is a notification black
+	// hole, so llm mode requires a successfully CONSTRUCTED notifier, not merely
+	// a configured notification string (PLAN.md 5.5, ADR 0016 §4, watch-out 16).
+	if cfg.ReviewMode == config.ReviewModeLLM && notif == nil {
+		return errors.New("REVIEW_MODE=llm requires at least one active human notification provider")
+	}
 
 	humanCoord.RegisterObserver(newDecisionObserver(peerClient, updater, observerTimeout, logger))
 
@@ -647,6 +654,12 @@ func WireManager(ctx context.Context, cfg *config.Config, logger *slog.Logger, m
 			return fmt.Errorf("init llm reviewer: %w", err)
 		}
 		llmReviewer = reviewer
+		logger.Info("initialized LLM auto-reviewer",
+			slog.String("reviewer_prompt_version", llm.ReviewerPromptVersion),
+			slog.String("reviewer_schema_version", llm.ReviewerSchemaVersion),
+			slog.String("llm_api_mode", string(cfg.LLMAPIMode)),
+			slog.String("prompt_trust_min_for_auto_allow", string(cfg.EffectivePromptTrustMinForAutoAllow())),
+		)
 	}
 
 	ctrlOpts := []controller.Option{
@@ -678,7 +691,11 @@ func WireManager(ctx context.Context, cfg *config.Config, logger *slog.Logger, m
 		PromptCleaner: peerClient,
 		Revoker:       lifecycleMgr,
 		Watcher:       narWatcher,
-		Logger:        logger,
+		// Escalation availability reflects actual notifier CONSTRUCTION success
+		// (notif != nil), so runHumanReview can fail closed before any NAR
+		// creation when no human notifier exists at runtime (ADR 0016 §4).
+		HumanEscalationAvailable: notif != nil,
+		Logger:                   logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init MCP server: %w", err)
@@ -745,7 +762,11 @@ func run(ctx context.Context, args []string, logOut io.Writer) error {
 	slog.SetDefault(logger)
 	ctrl.SetLogger(logr.FromSlogHandler(logger.Handler()))
 
-	logger.Info("starting KariNoKagi controller", slog.Any("config", cfg))
+	logger.Info("starting KariNoKagi controller",
+		slog.String("reviewer_prompt_version", llm.ReviewerPromptVersion),
+		slog.String("reviewer_schema_version", llm.ReviewerSchemaVersion),
+		slog.Any("config", cfg),
+	)
 
 	if err := runController(ctx, cfg, logger); err != nil {
 		logger.Error("KariNoKagi controller failed", slog.String("error", err.Error()))

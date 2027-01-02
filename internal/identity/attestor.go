@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 
 	"karinokagi.jjgadgets.tech/internal/attest"
 	"karinokagi.jjgadgets.tech/internal/config"
+	"karinokagi.jjgadgets.tech/internal/jsonstrict"
 	"karinokagi.jjgadgets.tech/internal/logging"
 	"karinokagi.jjgadgets.tech/internal/peer"
 )
@@ -33,7 +35,16 @@ const (
 	maxAttestBodyBytes = 256 << 10 // 256 KiB
 	maxSessionIDLen    = 256
 	maxUserPromptBytes = 64 << 10 // 64 KiB
+
+	// maxAttestJSONDepth bounds attestation envelope nesting (shared-parser
+	// semantics: the top-level value is depth 0; deeper values are rejected).
+	maxAttestJSONDepth = 64
 )
+
+// attestEnvelopeAllowedKeys is the EXACT case-sensitive top-level allowlist for
+// POST /api/v1/attest (PLAN.md §4.2). encoding/json case-folding is defeated by
+// checking structural keys before typed decoding (ADR 0009; PLAN.md §3.1).
+var attestEnvelopeAllowedKeys = []string{"tool_name", "tool_input", "session_id", "user_prompt"}
 
 // PeerAttestationPopper abstracts sibling-replica RAM lookup and non-destructive
 // hash inspection for Active-Active HA attestation resolution.
@@ -242,12 +253,15 @@ func (a *OutOfBandHookAttestor) ResolveDirectToken(ctx context.Context, bearerTo
 		return nil, fmt.Errorf("%w: pod missing valid UUIDv4 %s label", ErrInvalidPodState, podIDKey)
 	}
 
+	// A direct bearer resolution carries no attestation and therefore no
+	// prompt evidence: Missing provenance (ADR 0016 §2).
 	return &VerifiedCaller{
 		Namespace:      ns,
 		PodName:        podName,
 		PodUID:         pod.UID,
 		PodID:          podID,
 		ServiceAccount: sa,
+		PromptTrust:    PromptTrustMissing,
 	}, nil
 }
 
@@ -312,11 +326,8 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxAttestBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
-	var req AttestRequest
-	if err := dec.Decode(&req); err != nil {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			writeAttestError(w, http.StatusRequestEntityTooLarge, "request body too large")
@@ -325,8 +336,35 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		writeAttestError(w, http.StatusBadRequest, "unexpected trailing JSON content")
+
+	// Structural strict parse BEFORE typed decoding: one JSON object, no
+	// trailing data, duplicate-free exact keys at every nesting level, bounded
+	// depth. encoding/json alone accepts duplicate exact top-level keys
+	// (last-wins) and case-folded field names (ADR 0009; PLAN.md §3.1).
+	envelope, err := jsonstrict.ParseObject(rawBody, jsonstrict.Limits{
+		MaxBytes: maxAttestBodyBytes,
+		MaxDepth: maxAttestJSONDepth,
+	})
+	if err != nil {
+		if errors.Is(err, jsonstrict.ErrTooLarge) {
+			writeAttestError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	for key := range envelope {
+		if !slices.Contains(attestEnvelopeAllowedKeys, key) {
+			writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
+			return
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	var req AttestRequest
+	if err := dec.Decode(&req); err != nil {
+		writeAttestError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
 
@@ -362,6 +400,20 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Prompt-provenance trust stamping (ADR 0016 §2, ADR 0018): a prompt with
+	// visible content on request_network_access is in-agent CAPTURED evidence
+	// and stamps Unverified; an absent, empty, or whitespace/invisible-only
+	// user_prompt carries no evidence, clears req.UserPrompt, and stamps
+	// Missing (never rejecting with HTTP 400). Nothing under the current
+	// topology may stamp Verified: TokenReview authenticates the caller, never
+	// the prompt body (PLAN.md §2.4).
+	promptTrust := attest.PromptTrustMissing
+	if normalizedTool == attest.ToolRequestNetworkAccess && attest.HasVisiblePromptContent(req.UserPrompt) {
+		promptTrust = attest.PromptTrustUnverified
+	} else {
+		req.UserPrompt = ""
+	}
+
 	expiresAt := a.now().UTC().Add(a.cfg.AttestationTTL)
 	rec := attest.Record{
 		ID:                 attestID,
@@ -374,6 +426,7 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		ServiceAccount:     caller.ServiceAccount,
 		SessionID:          req.SessionID,
 		UserPrompt:         req.UserPrompt,
+		PromptTrust:        promptTrust,
 		ExpiresAt:          expiresAt,
 	}
 
@@ -454,6 +507,33 @@ func (a *OutOfBandHookAttestor) ResolveMCPCall(ctx context.Context, _ *http.Requ
 		return nil, fmt.Errorf("%w: unexpected user_prompt on non-request tool", attest.ErrInvalidInput)
 	}
 
+	// Prompt-provenance trust copying (ADR 0016 §2): the stamped trust level
+	// transfers verbatim onto the resolved caller together with the exact
+	// attested prompt bytes. Fail closed on absence or mismatch: an unstamped
+	// record (legacy peer replica or direct store insertion) normalizes to
+	// Missing, and trust/evidence consistency is enforced so a record can never
+	// carry prompt text without its provenance stamp or claim provenance
+	// without evidence.
+	trust := rec.PromptTrust
+	if trust == "" {
+		trust = PromptTrustMissing
+	}
+	switch trust {
+	case PromptTrustUnverified:
+		if !attest.HasVisiblePromptContent(rec.UserPrompt) {
+			return nil, fmt.Errorf("%w: attestation claims unverified prompt provenance without visible prompt evidence", attest.ErrInvalidInput)
+		}
+	case PromptTrustMissing:
+		if rec.UserPrompt != "" {
+			return nil, fmt.Errorf("%w: attestation carries prompt evidence without a provenance stamp", attest.ErrInvalidInput)
+		}
+	default:
+		// Includes the RESERVED PromptTrustVerified: no current-topology code
+		// path produces it, so a record claiming it is untrusted and fails
+		// closed rather than laundering a fabricated provenance claim.
+		return nil, fmt.Errorf("%w: attestation carries unsupported prompt provenance", attest.ErrInvalidInput)
+	}
+
 	return &VerifiedCaller{
 		Namespace:      rec.Namespace,
 		PodName:        rec.PodName,
@@ -462,6 +542,7 @@ func (a *OutOfBandHookAttestor) ResolveMCPCall(ctx context.Context, _ *http.Requ
 		ServiceAccount: rec.ServiceAccount,
 		SessionID:      rec.SessionID,
 		UserPrompt:     rec.UserPrompt,
+		PromptTrust:    trust,
 	}, nil
 }
 

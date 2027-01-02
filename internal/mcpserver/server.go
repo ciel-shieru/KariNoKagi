@@ -56,6 +56,27 @@ const (
 
 	reviewerCodeValidator = "code-validator"
 	reviewerLLM           = "llm"
+
+	// Static fail-closed deny reasons for human review staging failures. These
+	// are fixed strings: they never reflect prompts, capacity internals, or any
+	// untrusted input (AGENTS.md rules 1-2).
+	humanReviewPromptEvidenceRequiredMessage = "request denied: human review requires prompt evidence"
+	humanReviewPromptStageFailedMessage      = "request denied: failed to stage review prompt for human review"
+	// humanEscalationUnavailableMessage denies any human escalation that cannot
+	// reach a human (no constructed notifier). Static and non-sensitive: it
+	// never reflects prompts, notifier internals, or untrusted input (PLAN.md
+	// 3.6 item 7 / ADR 0016 §4).
+	humanEscalationUnavailableMessage = "request denied: human escalation unavailable"
+	// missingPromptProvenance* apply the deterministic server-side prompt-provenance
+	// trust rules (ADR 0016 §3; PLAN.md §5.1 WP1): Missing provenance is NEVER
+	// allow-routable. Static and non-sensitive: they never reflect prompts or
+	// untrusted input (AGENTS.md rules 1-2).
+	missingPromptProvenanceDenyMessage = "request denied: missing prompt provenance does not permit automatic allow"
+	// missingPromptProvenanceEscalationReason labels a Missing-trust conversion
+	// escalated through runHumanReview (its existing guards deny statically
+	// when escalation cannot reach a human or there is no prompt evidence to
+	// retain — no evidence-less PendingReview).
+	missingPromptProvenanceEscalationReason = "missing prompt provenance: automatic allow not permitted"
 )
 
 type httpRequestContextKey struct{}
@@ -87,6 +108,11 @@ type Dependencies struct {
 	PolicyApplyTimeout    time.Duration
 	ProgressInterval      time.Duration
 	WatchPollInterval     time.Duration
+	// HumanEscalationAvailable reports whether the composition root (WireManager)
+	// successfully CONSTRUCTED a human notification provider. When false, no
+	// ask-human escalation can reach a human, so runHumanReview denies with a
+	// static reason BEFORE any NAR creation (PLAN.md 3.6 item 7 / ADR 0016 §4).
+	HumanEscalationAvailable bool
 }
 
 // Server serves KariNoKagi's stateless Streamable-HTTP MCP tools and lifecycle
@@ -107,6 +133,10 @@ type Server struct {
 	maxLifecycleBodyBytes int64
 	policyApplyTimeout    time.Duration
 	progressInterval      time.Duration
+
+	// humanEscalationAvailable mirrors Dependencies.HumanEscalationAvailable:
+	// whether a human notification provider was constructed at wiring time.
+	humanEscalationAvailable bool
 
 	mcpServer         *mcp.Server
 	streamableHandler http.Handler
@@ -243,6 +273,8 @@ func NewServer(deps Dependencies) (*Server, error) {
 		maxLifecycleBodyBytes: maxLifecycle,
 		policyApplyTimeout:    policyTimeout,
 		progressInterval:      progressInterval,
+
+		humanEscalationAvailable: deps.HumanEscalationAvailable,
 	}
 
 	s.mcpServer = mcp.NewServer(
@@ -432,27 +464,176 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 	// 5. Execute configured review mode.
 	switch s.cfg.ReviewMode {
 	case config.ReviewModeLLM:
+		// Derive the expected permission item set ONCE from the validated NAR
+		// and enforce empty/over-cap fail-closed checks BEFORE calling the LLM.
+		expected := llm.BuildExpectedItems(nar)
+		if len(expected) == 0 {
+			s.logger.Warn("denying request: validated request produced zero expected permission items",
+				slog.String("namespace", nar.Namespace),
+				slog.String("request_name", nar.Name),
+			)
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeItemSetMismatch)), nil
+		}
+		if len(expected) > llm.MaxAssessedItems {
+			s.logger.Warn("denying request: expected permission items exceed the reviewer assessment cap",
+				slog.String("namespace", nar.Namespace),
+				slog.String("request_name", nar.Name),
+			)
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeItemsCapExceeded)), nil
+		}
+
 		decision := s.llmReviewer.Review(ctx, llm.ReviewInput{
-			NAR:        nar.DeepCopy(),
-			UserPrompt: caller.UserPrompt,
+			NAR:         nar.DeepCopy(),
+			UserPrompt:  caller.UserPrompt,
+			PromptTrust: caller.PromptTrust,
 		})
+
+		// Fail-closed error fallback never allows and always persists a static
+		// server-mapped reason code (ADR 0017).
+		if decision.Fallback {
+			if decision.Action == llm.ActionAskHuman {
+				return s.runHumanReview(ctx, req, nar, caller.UserPrompt, llm.EffectivePromptTrust(caller.PromptTrust, caller.UserPrompt), llm.StaticReasonForCode(llm.ReasonCodeReviewerErrorEscalated)), nil
+			}
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeReviewerError)), nil
+		}
+
+		// Defense in depth: reject any non-fallback decision missing items
+		// (eliminates the legacy items == nil bypass; ADR 0017).
+		if decision.Items == nil {
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeInvalidDecision)), nil
+		}
+
+		// Always aggregate deterministically against the server-derived expected
+		// item set, normalized prompt provenance trust, and explicit
+		// PROMPT_TRUST_MIN_FOR_AUTO_ALLOW policy (ADR 0017, ADR 0018).
+		promptTrust := llm.EffectivePromptTrust(caller.PromptTrust, caller.UserPrompt)
+		decision = llm.AggregateDecisionWithPolicy(
+			expected,
+			decision,
+			promptTrust,
+			attest.PromptTrust(s.cfg.EffectivePromptTrustMinForAutoAllow()),
+		)
+
+		// Persist and emit ONLY static server-mapped strings derived from the
+		// closed ReasonCode enum — never model-authored decision.Justification.
+		staticReason := llm.StaticReasonForCode(decision.ReasonCode)
 		switch decision.Action {
 		case llm.ActionAllow:
-			return s.handleLLMAllow(ctx, nar, decision.Justification), nil
+			if converted := s.routePromptTrustAllow(ctx, req, nar, caller); converted != nil {
+				return converted, nil
+			}
+			if narRequiresHumanReview(s.cfg, nar) {
+				s.logger.Warn("escalating would-be allow: operator policy requires human review",
+					slog.String("namespace", nar.Namespace),
+					slog.String("request_name", nar.Name),
+					slog.String("reason_code", string(llm.ReasonCodeOperatorPolicyRequiresHuman)),
+				)
+				return s.runHumanReview(ctx, req, nar, caller.UserPrompt, promptTrust, llm.StaticReasonForCode(llm.ReasonCodeOperatorPolicyRequiresHuman)), nil
+			}
+			return s.handleLLMAllow(ctx, nar, staticReason), nil
 		case llm.ActionDeny:
-			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, decision.Justification), nil
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, staticReason), nil
 		case llm.ActionAskHuman:
-			return s.runHumanReview(ctx, req, nar, caller.UserPrompt, decision.Justification), nil
+			return s.runHumanReview(ctx, req, nar, caller.UserPrompt, promptTrust, staticReason), nil
 		default:
-			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, "request denied: unrecognized reviewer decision"), nil
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeInvalidDecision)), nil
 		}
 
 	case config.ReviewModeAlert:
-		return s.runHumanReview(ctx, req, nar, caller.UserPrompt, ""), nil
+		return s.runHumanReview(ctx, req, nar, caller.UserPrompt, llm.EffectivePromptTrust(caller.PromptTrust, caller.UserPrompt), ""), nil
 
 	default:
 		return s.recordAndReturnDeny(ctx, nar, reviewerCodeValidator, "request denied: unsupported review mode"), nil
 	}
+}
+
+// narRequiresHumanReview evaluates the deterministic, LLM-bypass-proof Go
+// human-escalation gates (ADR 0018): REQUIRE_HUMAN_POD_DESTINATIONS,
+// REQUIRE_HUMAN_FQDN_PATTERNS, and REQUIRE_HUMAN_PORTS.
+func narRequiresHumanReview(cfg *config.Config, nar *v1alpha1.NetworkAccessRequest) bool {
+	if cfg == nil || nar == nil {
+		return false
+	}
+	if cfg.RequireHumanPodDestinations && nar.Spec.Destination.Pod != nil {
+		return true
+	}
+	if nar.Spec.Destination.FQDN != nil {
+		for _, host := range nar.Spec.Destination.FQDN.Hostnames {
+			if cfg.RequiresHumanForFQDN(host) {
+				return true
+			}
+		}
+	}
+	for _, p := range nar.Spec.Ports {
+		if cfg.RequiresHumanForPort(p.Port) {
+			return true
+		}
+	}
+	return false
+}
+
+// routePromptTrustAllow applies the deterministic server-side prompt-provenance
+// trust rules to a would-be automatic allow (ADR 0016 §3, ADR 0018).
+// It returns nil when the allow stands, or the converted terminal result:
+//
+//   - Missing provenance is NEVER allowed. The would-be allow converts to
+//     human escalation: with no functioning notifier the request is denied
+//     statically; with escalation available the conversion routes through
+//     runHumanReview's existing fail-closed guards, which deny statically
+//     because Missing provenance carries no visible prompt evidence to retain —
+//     a Missing-trust request can never become an Approved NAR nor an
+//     evidence-less PendingReview.
+//   - Unverified provenance is permitted to allow ONLY when
+//     PROMPT_TRUST_MIN_FOR_AUTO_ALLOW=unverified and every expected item passed
+//     mandatory per-item parsing and llm.AggregateDecisionWithPolicy upstream
+//     (with explicit and necessary_inference treated symmetrically under
+//     ADR 0018). When PROMPT_TRUST_MIN_FOR_AUTO_ALLOW=verified (or unrecognized),
+//     this function provides a defense-in-depth escalation backstop using
+//     ReasonCodePromptTrustInsufficient.
+//   - Verified provenance is reserved for a future trusted-witness
+//     architecture; no current-topology path produces it (attestation records
+//     claiming it fail closed at resolution, see internal/identity).
+//
+// The LLM error-fallback path needs no conversion here:
+// cfg.EffectiveLLMErrorFallback() can only yield ask-human or deny, never
+// allow, so a fallback decision never reaches this function's allow branch.
+func (s *Server) routePromptTrustAllow(
+	ctx context.Context,
+	req *mcp.CallToolRequest,
+	nar *v1alpha1.NetworkAccessRequest,
+	caller *identity.VerifiedCaller,
+) *mcp.CallToolResult {
+	// Defense in depth: normalize through the SAME llm.EffectivePromptTrust
+	// boundary the item-mode aggregation above uses, so an unstamped
+	// (zero-value) trust level presents as Unverified when visible prompt
+	// evidence was delivered and as Missing otherwise.
+	trust := llm.EffectivePromptTrust(caller.PromptTrust, caller.UserPrompt)
+	if trust == attest.PromptTrustMissing {
+		s.logger.Warn("converting would-be allow: missing prompt provenance",
+			slog.String("namespace", nar.Namespace),
+			slog.String("request_name", nar.Name),
+		)
+
+		if !s.humanEscalationAvailable {
+			// Fail closed: a Missing-trust allow without a reachable human is a
+			// static deny, never an Approved NAR.
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, missingPromptProvenanceDenyMessage)
+		}
+
+		// Escalate through the existing guarded path. Missing provenance carries no
+		// visible prompt evidence, so runHumanReview's guards deny statically
+		// instead of creating an evidence-less PendingReview.
+		return s.runHumanReview(ctx, req, nar, caller.UserPrompt, trust, missingPromptProvenanceEscalationReason)
+	}
+	if trust == attest.PromptTrustUnverified && s.cfg.EffectivePromptTrustMinForAutoAllow() != config.PromptTrustMinUnverified {
+		s.logger.Warn("converting would-be allow: prompt provenance trust insufficient",
+			slog.String("namespace", nar.Namespace),
+			slog.String("request_name", nar.Name),
+			slog.String("reason_code", string(llm.ReasonCodePromptTrustInsufficient)),
+		)
+		return s.runHumanReview(ctx, req, nar, caller.UserPrompt, trust, llm.StaticReasonForCode(llm.ReasonCodePromptTrustInsufficient))
+	}
+	return nil
 }
 
 func (s *Server) handleLLMAllow(ctx context.Context, nar *v1alpha1.NetworkAccessRequest, justification string) *mcp.CallToolResult {
@@ -507,8 +688,35 @@ func (s *Server) runHumanReview(
 	req *mcp.CallToolRequest,
 	nar *v1alpha1.NetworkAccessRequest,
 	userPrompt string,
+	promptTrust attest.PromptTrust,
 	llmEscalationReason string,
 ) *mcp.CallToolResult {
+	// FAIL CLOSED: ask-human that cannot reach a human is NEVER a PendingReview
+	// (PLAN.md 3.6 item 7 / ADR 0016 §4): when the composition root did not
+	// construct a human notification provider, deny statically BEFORE any NAR
+	// creation. This covers both the ordinary LLM ActionAskHuman path and the
+	// LLM_ERROR_FALLBACK=ask-human path; no PendingReview, no prompt in the
+	// result. (WireManager already rejects both review modes without a notifier
+	// at startup; this guard is the runtime fail-closed backstop.)
+	if !s.humanEscalationAvailable {
+		s.logger.Warn("denying human review: human escalation unavailable",
+			slog.String("namespace", nar.Namespace),
+			slog.String("request_name", nar.Name),
+		)
+		return denyToolResult(nar, humanEscalationUnavailableMessage)
+	}
+
+	// FAIL CLOSED: a human review without visible prompt evidence must NEVER
+	// become a PendingReview (PLAN.md 3.7 / ADR 0016 §5 / ADR 0018): deny
+	// statically BEFORE any NAR creation — no evidence-less human review can exist.
+	if !attest.HasVisiblePromptContent(userPrompt) {
+		s.logger.Warn("denying human review without prompt evidence",
+			slog.String("namespace", nar.Namespace),
+			slog.String("request_name", nar.Name),
+		)
+		return toolErrorResult(humanReviewPromptEvidenceRequiredMessage)
+	}
+
 	// RACE-FREE ORDERING:
 	// 1) Create CR with empty Status.Phase so leader reconciler does NOT fetch
 	//    user_prompt before nar.UID is assigned and stored in RAM.
@@ -522,9 +730,10 @@ func (s *Server) runHumanReview(
 		return toolErrorResult("failed to create network access request")
 	}
 
-	// 2) Store verified user_prompt purely in RAM keyed by nar.UID, with
-	//    single-fire sync.Once cleanup so local + peer RAM is wiped exactly once
-	//    regardless of completion, error, cancellation, or timeout.
+	// 2) Store captured user_prompt and its server-derived trust purely in RAM
+	//    keyed by nar.UID, with single-fire sync.Once cleanup so local + peer
+	//    RAM is wiped exactly once regardless of completion, error, cancellation,
+	//    or timeout.
 	var cleanupOnce sync.Once
 	cleanupPromptOnce := func() {
 		cleanupOnce.Do(func() {
@@ -532,8 +741,18 @@ func (s *Server) runHumanReview(
 		})
 	}
 	if nar.UID != "" {
-		if userPrompt != "" {
-			s.promptStore.Put(nar.UID, userPrompt, s.cfg.ReviewTimeout+time.Minute)
+		// FAIL CLOSED: if the prompt cannot be staged in RAM (typed capacity
+		// error after purge-then-fail, or invalid input), cleanly remove the
+		// untransitioned empty-phase NAR and deny statically. Never reach the
+		// PendingReview transition without the prompt evidence in RAM.
+		if err := s.promptStore.PutWithTrust(nar.UID, userPrompt, promptTrust, s.cfg.ReviewTimeout+time.Minute); err != nil {
+			s.logger.Error("failed to stage user prompt for human review",
+				slog.String("namespace", nar.Namespace),
+				slog.String("request_name", nar.Name),
+				slog.String("error", err.Error()),
+			)
+			s.deleteLeakedNAR(nar)
+			return toolErrorResult(humanReviewPromptStageFailedMessage)
 		}
 		defer cleanupPromptOnce()
 	}
@@ -660,6 +879,13 @@ func (s *Server) recordAndReturnDeny(
 		}
 	}
 
+	return denyToolResult(nar, reason)
+}
+
+// denyToolResult builds the static terminal-deny tool result shared by the
+// LLM/code deny path (recordAndReturnDeny) and the escalation-unavailable
+// guard. The justification must always be a static, non-sensitive string.
+func denyToolResult(nar *v1alpha1.NetworkAccessRequest, reason string) *mcp.CallToolResult {
 	return toolJSONResult(RequestNetworkAccessResult{
 		RequestID:     nar.Name,
 		Action:        "deny",

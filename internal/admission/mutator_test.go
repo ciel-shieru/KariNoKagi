@@ -105,11 +105,15 @@ type jsonPatchOp struct {
 func applyJSONPatchToRaw(t *testing.T, original []byte, patchBytes []byte) []byte {
 	t.Helper()
 	var doc any
-	if err := json.Unmarshal(original, &doc); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(original))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
 		t.Fatalf("unmarshal original json: %v", err)
 	}
 	var ops []jsonPatchOp
-	if err := json.Unmarshal(patchBytes, &ops); err != nil {
+	patchDec := json.NewDecoder(bytes.NewReader(patchBytes))
+	patchDec.UseNumber()
+	if err := patchDec.Decode(&ops); err != nil {
 		t.Fatalf("unmarshal patch json: %v", err)
 	}
 	for i, op := range ops {
@@ -1041,6 +1045,8 @@ func TestPodMutatorPreservesUnknownJSONFields(t *testing.T) {
 		"spec": {
 			"futureField": "keep-me",
 			"largeInt": 1000000000,
+			"largeInt64": 9007199254740993,
+			"exactFloat": 1.50,
 			"volumes": [
 				{"name": "existing", "emptyDir": {}, "futureVolumeField": "keep-vol"}
 			],
@@ -1064,6 +1070,21 @@ func TestPodMutatorPreservesUnknownJSONFields(t *testing.T) {
 	if !resp.Allowed {
 		t.Fatalf("expected allowed, got %+v", resp.Result)
 	}
+
+	// Verify RFC 6902 JSONPatch does not emit spurious replace/remove ops on
+	// untouched numeric fields (ADR 0019 PreserveNumbers: true).
+	var patchOps []jsonPatchOp
+	if err := json.Unmarshal(resp.Patch, &patchOps); err != nil {
+		t.Fatalf("unmarshal resp.Patch: %v", err)
+	}
+	for _, op := range patchOps {
+		for _, forbiddenPath := range []string{"/spec/largeInt", "/spec/largeInt64", "/spec/exactFloat"} {
+			if op.Path == forbiddenPath || strings.HasPrefix(op.Path, forbiddenPath+"/") {
+				t.Fatalf("resp.Patch unexpectedly touched untouched numeric field %q: %+v", forbiddenPath, op)
+			}
+		}
+	}
+
 	patchedRaw := applyJSONPatchToRaw(t, raw, resp.Patch)
 	var doc map[string]any
 	dec := json.NewDecoder(bytes.NewReader(patchedRaw))
@@ -1075,8 +1096,14 @@ func TestPodMutatorPreservesUnknownJSONFields(t *testing.T) {
 	if !ok || specMap["futureField"] != "keep-me" {
 		t.Fatalf("expected unknown futureField to be preserved, got spec=%+v", doc["spec"])
 	}
-	if num, ok := specMap["largeInt"].(json.Number); !ok || num.String() != "1000000000" {
-		t.Fatalf("expected largeInt 1000000000 preserved verbatim, got %v (%T)", specMap["largeInt"], specMap["largeInt"])
+	for field, wantLex := range map[string]string{
+		"largeInt":   "1000000000",
+		"largeInt64": "9007199254740993",
+		"exactFloat": "1.50",
+	} {
+		if num, ok := specMap[field].(json.Number); !ok || num.String() != wantLex {
+			t.Fatalf("expected %s %s preserved verbatim, got %v (%T)", field, wantLex, specMap[field], specMap[field])
+		}
 	}
 	vols, ok := specMap["volumes"].([]any)
 	if !ok || len(vols) != 2 {
@@ -1273,6 +1300,66 @@ func TestPodMutatorStrictJSONAndAntiSmuggling(t *testing.T) {
 			name: "invalid UTF-8 bytes in raw JSON",
 			raw:  []byte("{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"\xff\",\"labels\":{\"karinokagi.jjgadgets.tech/enrolled\":\"true\"}},\"spec\":{\"containers\":[{\"name\":\"app\",\"image\":\"busybox\"}]}}"),
 		},
+		{
+			name: "unicode-escaped duplicate volumes key smuggling",
+			raw: []byte(`{
+				"apiVersion":"v1","kind":"Pod",
+				"metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"}},
+				"spec":{
+					"volumes":[{"name":"karinokagi-token","emptyDir":{}}],
+					"\u0076olumes":[],
+					"containers":[{"name":"app","image":"busybox"}]
+				}
+			}`),
+		},
+		{
+			name: "unicode-escaped duplicate volumeMounts key smuggling",
+			raw: []byte(`{
+				"apiVersion":"v1","kind":"Pod",
+				"metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"}},
+				"spec":{"containers":[{
+					"name":"app","image":"busybox",
+					"volumeMounts":[{"name":"evil","mountPath":"/var/run/secrets/karinokagi"}],
+					"volume\u004dounts":[]
+				}]}
+			}`),
+		},
+		{
+			name: "trailing JSON object after Pod",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}{}`),
+		},
+		{
+			name: "trailing number after Pod",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}} 42`),
+		},
+		{
+			name: "unpaired high UTF-16 surrogate in value",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},"annotations":{"note":"\ud800"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+		},
+		{
+			name: "unpaired low UTF-16 surrogate in value",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},"annotations":{"note":"\udc00"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+		},
+		{
+			name: "unpaired high surrogate followed by plain text",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},"annotations":{"note":"\ud800abc"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+		},
+		{
+			name: "reversed UTF-16 surrogate pair",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},"annotations":{"note":"\udc00\ud800"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+		},
+		{
+			name: "unpaired UTF-16 surrogate in object key",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},"annotations":{"\ud801":"x"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+		},
+		{
+			name: "non-finite overflow number 1e999",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"}},"spec":{"extra":1e999,"containers":[{"name":"app","image":"busybox"}]}}`),
+		},
+		{
+			name: "oversized req.Object.Raw exceeding MaxAdmissionBodyBytes",
+			raw:  []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},"annotations":{"pad":"` + strings.Repeat("a", admission.MaxAdmissionBodyBytes+1) + `"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+		},
 	}
 
 	for _, tc := range rejectedCases {
@@ -1283,6 +1370,52 @@ func TestPodMutatorStrictJSONAndAntiSmuggling(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("valid UTF-16 surrogate pair positive control allowed", func(t *testing.T) {
+		raw := []byte(`{
+			"apiVersion":"v1","kind":"Pod",
+			"metadata":{
+				"name":"emoji-pod",
+				"labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},
+				"annotations":{"emoji":"\ud83d\ude00"}
+			},
+			"spec":{"containers":[{"name":"app","image":"busybox"}]}
+		}`)
+		resp := mutator.Handle(context.Background(), makeRawReq(raw))
+		patched := applyResponseToPod(t, raw, resp)
+		if patched.Annotations["emoji"] != "\U0001f600" {
+			t.Fatalf("expected valid surrogate pair preserved, got %q", patched.Annotations["emoji"])
+		}
+	})
+
+	t.Run("strict JSON rejection errors never reflect untrusted markers into response or slog", func(t *testing.T) {
+		const marker = "SECRET_ADMISSION_MARKER_7391"
+		var logBuf bytes.Buffer
+		capturedLogger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		capMutator, err := admission.NewPodMutator(cfg, capturedLogger)
+		if err != nil {
+			t.Fatalf("NewPodMutator: %v", err)
+		}
+
+		payloads := [][]byte{
+			[]byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true","` + marker + `":"a","` + marker + `":"b"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+			[]byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"}},"spec":{"` + marker + `":}}`),
+			[]byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}} ` + marker),
+			[]byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"karinokagi.jjgadgets.tech/enrolled":"true"},"annotations":{"` + marker + `":"\ud800"}},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`),
+		}
+		for i, raw := range payloads {
+			resp := capMutator.Handle(context.Background(), makeRawReq(raw))
+			if resp.Allowed {
+				t.Fatalf("payload[%d]: expected Allowed=false", i)
+			}
+			if resp.Result != nil && strings.Contains(resp.Result.Message, marker) {
+				t.Fatalf("SECURITY VIOLATION: payload[%d] reflected marker into AdmissionResponse.Result.Message: %q", i, resp.Result.Message)
+			}
+		}
+		if strings.Contains(logBuf.String(), marker) {
+			t.Fatalf("SECURITY VIOLATION: strict JSON rejection reflected marker into slog output: %s", logBuf.String())
+		}
+	})
 
 	t.Run("mixed-case user labels and annotations remain allowed", func(t *testing.T) {
 		raw := []byte(`{
@@ -1553,6 +1686,8 @@ func TestHTTPHandler(t *testing.T) {
 	})
 
 	t.Run("malformed, untyped, duplicate-key, or case-folded AdmissionReview rejected fail-closed with 400", func(t *testing.T) {
+		deepReview := `{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"1","extra":` +
+			strings.Repeat(`{"a":`, 70) + `1` + strings.Repeat(`}`, 70) + `}}`
 		payloads := []string{
 			``,
 			`null`,
@@ -1566,9 +1701,14 @@ func TestHTTPHandler(t *testing.T) {
 			`{"apiVersion":"admission.k8s.io/v1","kind":"Pod","request":{"uid":"1"}}`,
 			`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"1"}}{}`,
 			`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"1"},"request":{"uid":"2"}}`,
+			`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"1"},"\u0072equest":{"uid":"2"}}`,
 			`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","Request":{"uid":"1"}}`,
 			`{"APIVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"1"}}`,
 			`{"apiVersion":"admission.k8s.io/v1","Kind":"AdmissionReview","request":{"uid":"1"}}`,
+			`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"\ud800"}}`,
+			`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"\udc00"}}`,
+			"{\"apiVersion\":\"admission.k8s.io/v1\",\"kind\":\"AdmissionReview\",\"request\":{\"uid\":\"\xff\"}}",
+			deepReview,
 		}
 		for _, p := range payloads {
 			req := httptest.NewRequest(http.MethodPost, "/mutate-pod", strings.NewReader(p))

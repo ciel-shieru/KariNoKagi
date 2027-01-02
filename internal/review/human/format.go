@@ -24,8 +24,8 @@ func FormatDestination(dst v1alpha1.DestinationSpec) string {
 		parts := make([]string, 0, len(dst.Pod.Targets))
 		for _, t := range dst.Pod.Targets {
 			parts = append(parts, fmt.Sprintf("ns{%s} / pod{%s}",
-				formatLabelSelector(t.NamespaceSelector),
-				formatLabelSelector(t.PodSelector),
+				FormatLabelSelector(t.NamespaceSelector),
+				FormatLabelSelector(t.PodSelector),
 			))
 		}
 		return "Pod: " + strings.Join(parts, "; ")
@@ -43,7 +43,9 @@ func FormatPorts(ports []v1alpha1.PortSpec) string {
 	return strings.Join(parts, ", ")
 }
 
-func formatLabelSelector(sel metav1.LabelSelector) string {
+// FormatLabelSelector renders a deterministic human-readable representation of
+// a Kubernetes LabelSelector ("*" when empty).
+func FormatLabelSelector(sel metav1.LabelSelector) string {
 	parts := make([]string, 0, len(sel.MatchLabels)+len(sel.MatchExpressions))
 	for _, k := range slices.Sorted(maps.Keys(sel.MatchLabels)) {
 		parts = append(parts, k+"="+sel.MatchLabels[k])

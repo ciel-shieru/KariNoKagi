@@ -43,8 +43,11 @@ overrides under controllers.karinokagi.containers.karinokagi.env / envFrom.
     "AUDIT_RETENTION" (dig "auditRetention" "24h" $k)
     "REVIEW_MODE" (dig "reviewMode" "alert" $k)
     "REVIEW_TIMEOUT" (dig "reviewTimeout" "5m" $k)
+    "PROMPT_TRUST_MIN_FOR_AUTO_ALLOW" (dig "promptTrustMinForAutoAllow" "unverified" $k)
+    "REQUIRE_HUMAN_POD_DESTINATIONS" (dig "requireHumanPodDestinations" false $k | toString)
     "LLM_API_MODE" (dig "llm" "apiMode" "chat_completions" $k)
     "LLM_JSON_OBJECT_FALLBACK" (dig "llm" "jsonObjectFallback" false $k | toString)
+    "LLM_ALLOW_INSECURE_HTTP" (dig "llm" "allowInsecureHTTP" false $k | toString)
     "LLM_TIMEOUT" (dig "llm" "timeout" "30s" $k)
     "LLM_TEMPERATURE" (dig "llm" "temperature" 0 $k | toString)
     "LLM_ERROR_FALLBACK" (dig "llm" "errorFallback" "deny" $k)
@@ -87,6 +90,20 @@ overrides under controllers.karinokagi.containers.karinokagi.env / envFrom.
   {{- $blockedNS := dig "blockedTargetNamespaces" list $k -}}
   {{- if gt (len $blockedNS) 0 -}}
     {{- $_ := set $generatedEnv "BLOCKED_TARGET_NAMESPACES" (join "," $blockedNS) -}}
+  {{- end -}}
+
+  {{- $reqHumanFQDNs := dig "requireHumanFQDNPatterns" list $k -}}
+  {{- if gt (len $reqHumanFQDNs) 0 -}}
+    {{- $_ := set $generatedEnv "REQUIRE_HUMAN_FQDN_PATTERNS" (join "," $reqHumanFQDNs) -}}
+  {{- end -}}
+
+  {{- $reqHumanPorts := dig "requireHumanPorts" list $k -}}
+  {{- if gt (len $reqHumanPorts) 0 -}}
+    {{- $portStrings := list -}}
+    {{- range $p := $reqHumanPorts -}}
+      {{- $portStrings = append $portStrings (printf "%d" (int64 $p)) -}}
+    {{- end -}}
+    {{- $_ := set $generatedEnv "REQUIRE_HUMAN_PORTS" (join "," $portStrings) -}}
   {{- end -}}
 
   {{- $presets := dig "denyReasonPresets" list $k -}}

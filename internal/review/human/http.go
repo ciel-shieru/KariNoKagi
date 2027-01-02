@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"karinokagi.jjgadgets.tech/api/v1alpha1"
+	"karinokagi.jjgadgets.tech/internal/attest"
 )
 
 const (
@@ -69,12 +70,23 @@ type reviewCardData struct {
 	ExpiresAtUTC        string
 	Destinations        string
 	Ports               string
+	PromptHeading       string
 	UserPrompt          string
 	HasUserPrompt       bool
 	AgentJustification  string
 	LLMEscalationReason string
 	Presets             []presetView
 	TTLOptions          []ttlOption
+}
+
+func promptHeading(hasPrompt bool, trust attest.PromptTrust) string {
+	if !hasPrompt {
+		return "Captured User Prompt (Not Available)"
+	}
+	if trust == attest.PromptTrustVerified {
+		return "Captured User Prompt (Verified)"
+	}
+	return "Captured User Prompt (Unverified — In-Pod Hook)"
 }
 
 type resultPageData struct {
@@ -129,12 +141,24 @@ func (c *Coordinator) HandleReviewCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var userPrompt string
-	var hasPrompt bool
+	var (
+		userPrompt  string
+		promptTrust attest.PromptTrust
+		hasPrompt   bool
+	)
 	if c.prompts != nil {
-		userPrompt, hasPrompt = c.prompts.FetchPrompt(r.Context(), nar.UID)
-		userPrompt = strings.TrimSpace(userPrompt)
-		hasPrompt = hasPrompt && userPrompt != ""
+		if trustProvider, ok := c.prompts.(PromptTrustProvider); ok {
+			userPrompt, promptTrust, hasPrompt = trustProvider.FetchPromptWithTrust(r.Context(), nar.UID)
+		} else {
+			userPrompt, hasPrompt = c.prompts.FetchPrompt(r.Context(), nar.UID)
+			promptTrust = attest.PromptTrustUnverified
+		}
+		if hasPrompt && attest.HasVisiblePromptContent(userPrompt) {
+			userPrompt = strings.TrimSpace(userPrompt)
+		} else {
+			userPrompt = ""
+			hasPrompt = false
+		}
 	}
 
 	presets := make([]presetView, 0, len(c.cfg.DenyReasonPresets))
@@ -162,6 +186,7 @@ func (c *Coordinator) HandleReviewCard(w http.ResponseWriter, r *http.Request) {
 		ExpiresAtUTC:        nar.CreationTimestamp.Time.Add(c.cfg.ReviewTimeout).UTC().Format(time.RFC3339),
 		Destinations:        FormatDestination(nar.Spec.Destination),
 		Ports:               FormatPorts(nar.Spec.Ports),
+		PromptHeading:       promptHeading(hasPrompt, promptTrust),
 		UserPrompt:          userPrompt,
 		HasUserPrompt:       hasPrompt,
 		AgentJustification:  nar.Spec.Justification,
@@ -511,7 +536,7 @@ Ports: {{.Ports}}</pre>
   </div>
 
   <div class="section prompt">
-    <h2>Verified User Prompt</h2>
+    <h2>{{.PromptHeading}}</h2>
     {{if .HasUserPrompt}}<pre>{{.UserPrompt}}</pre>{{else}}<pre>(not available)</pre>{{end}}
   </div>
 

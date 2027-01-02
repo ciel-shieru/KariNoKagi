@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"karinokagi.jjgadgets.tech/internal/attest"
+	"karinokagi.jjgadgets.tech/internal/jsonstrict"
 )
 
 const maxJSONDepth = 64
@@ -79,86 +80,44 @@ func decodeStrictJSONObject[T any](raw []byte, allowEmpty bool, validateKeys fun
 	return out, nil
 }
 
-func parseStrictJSONObject(raw []byte) (map[string]any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
+// strictJSONLimits bounds the structural parse of MCP tool arguments and
+// lifecycle payloads. Raw size is already bounded at the HTTP ingress
+// (MaxMCPBodyBytes / MaxLifecycleBodyBytes) and nesting is capped at
+// maxJSONDepth; the remaining dimensions stay unbounded so the accepted
+// argument syntax is exactly the pre-shared-parser behaviour (PLAN.md §2.5
+// requires one identical JSON semantics across every KariNoKagi boundary).
+var strictJSONLimits = jsonstrict.Limits{MaxDepth: maxJSONDepth}
 
-	val, err := readStrictJSONValue(dec, 0)
+// parseStrictJSONObject delegates the structural parse to the shared
+// internal/jsonstrict parser (single value, no trailing data, duplicate-free
+// exact keys at every nesting level, bounded depth) and maps the static
+// sentinels onto this package's historical error strings.
+func parseStrictJSONObject(raw []byte) (map[string]any, error) {
+	obj, err := jsonstrict.ParseObject(raw, strictJSONLimits)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("unexpected trailing JSON content")
-	}
-	obj, ok := val.(map[string]any)
-	if !ok {
-		return nil, errors.New("arguments must be a JSON object")
+		return nil, mapStrictJSONError(err)
 	}
 	return obj, nil
 }
 
-func readStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return tok, nil
-	}
-	if depth+1 > maxJSONDepth {
-		return nil, fmt.Errorf("JSON nesting depth exceeds maximum %d", maxJSONDepth)
-	}
-	switch delim {
-	case '{':
-		obj := make(map[string]any)
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				return nil, err
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				return nil, errors.New("expected string key in JSON object")
-			}
-			if _, dup := obj[key]; dup {
-				return nil, errors.New("duplicate JSON key")
-			}
-			val, err := readStrictJSONValue(dec, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			obj[key] = val
-		}
-		endTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		if endTok != json.Delim('}') {
-			return nil, errors.New("expected closing brace in JSON object")
-		}
-		return obj, nil
-
-	case '[':
-		arr := make([]any, 0)
-		for dec.More() {
-			val, err := readStrictJSONValue(dec, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			arr = append(arr, val)
-		}
-		endTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		if endTok != json.Delim(']') {
-			return nil, errors.New("expected closing bracket in JSON array")
-		}
-		return arr, nil
-
+// mapStrictJSONError maps jsonstrict sentinels to static error strings; it
+// never embeds untrusted keys, values or characters (standard library syntax
+// errors, which can quote offending input, are already collapsed into
+// ErrMalformedJSON by jsonstrict).
+func mapStrictJSONError(err error) error {
+	switch {
+	case errors.Is(err, jsonstrict.ErrInvalidUTF8):
+		return errors.New("JSON payload contains invalid UTF-8")
+	case errors.Is(err, jsonstrict.ErrDuplicateKey):
+		return errors.New("duplicate JSON key")
+	case errors.Is(err, jsonstrict.ErrTrailingData):
+		return errors.New("unexpected trailing JSON content")
+	case errors.Is(err, jsonstrict.ErrDepthExceeded):
+		return fmt.Errorf("JSON nesting depth exceeds maximum %d", maxJSONDepth)
+	case errors.Is(err, jsonstrict.ErrNotObject):
+		return errors.New("arguments must be a JSON object")
 	default:
-		return nil, errors.New("unexpected JSON delimiter")
+		return errors.New("invalid JSON arguments")
 	}
 }
 

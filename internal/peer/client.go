@@ -422,42 +422,55 @@ func (c *Client) popFromPeer(ctx context.Context, peerAddr, token string, payloa
 // FetchPrompt implements PromptFetcher. It checks the local PromptStore first
 // (if configured) and on a miss queries sibling replicas over :8444 TLS.
 func (c *Client) FetchPrompt(ctx context.Context, narUID types.UID) (string, bool) {
+	prompt, _, ok := c.FetchPromptWithTrust(ctx, narUID)
+	return prompt, ok
+}
+
+// FetchPromptWithTrust retrieves a PendingReview user_prompt together with its
+// server-derived PromptTrust from local RAM or sibling replicas over :8444 TLS.
+// Any unknown non-empty wire PromptTrust outside {Unverified, Verified} is
+// normalized fail-closed to attest.PromptTrustUnverified.
+func (c *Client) FetchPromptWithTrust(ctx context.Context, narUID types.UID) (string, attest.PromptTrust, bool) {
 	if !isValidNARUID(string(narUID)) {
-		return "", false
+		return "", "", false
 	}
 	if c.localPrompts != nil {
-		if prompt, ok := c.localPrompts.Get(narUID); ok {
-			return prompt, true
+		if prompt, trust, ok := c.localPrompts.GetWithTrust(narUID); ok {
+			return prompt, trust, true
 		}
 	}
 
 	peers, err := c.discoverValidatedPeers(ctx)
 	if err != nil {
 		c.logger.Warn("peer discovery failed during prompt fetch", "nar_uid", string(narUID), "error", err)
-		return "", false
+		return "", "", false
 	}
 	if len(peers) == 0 {
-		return "", false
+		return "", "", false
 	}
 
 	token, err := c.readFreshToken()
 	if err != nil {
 		c.logger.Warn("failed to read peer token during prompt fetch", "error", err)
-		return "", false
+		return "", "", false
 	}
 
 	fanCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	promptCh := make(chan string, len(peers))
+	type promptResult struct {
+		prompt string
+		trust  attest.PromptTrust
+	}
+	promptCh := make(chan promptResult, len(peers))
 	var wg sync.WaitGroup
 	for _, addr := range peers {
 		wg.Add(1)
 		go func(peerAddr string) {
 			defer wg.Done()
-			if prompt, ok := c.fetchPromptFromPeer(fanCtx, peerAddr, token, narUID); ok {
+			if prompt, trust, ok := c.fetchPromptFromPeer(fanCtx, peerAddr, token, narUID); ok {
 				cancel()
-				promptCh <- prompt
+				promptCh <- promptResult{prompt: prompt, trust: trust}
 			}
 		}(addr)
 	}
@@ -466,38 +479,44 @@ func (c *Client) FetchPrompt(ctx context.Context, narUID types.UID) (string, boo
 		close(promptCh)
 	}()
 
-	if prompt, ok := <-promptCh; ok {
-		return prompt, true
+	if res, ok := <-promptCh; ok {
+		return res.prompt, res.trust, true
 	}
-	return "", false
+	return "", "", false
 }
 
-func (c *Client) fetchPromptFromPeer(ctx context.Context, peerAddr, token string, narUID types.UID) (string, bool) {
+func (c *Client) fetchPromptFromPeer(ctx context.Context, peerAddr, token string, narUID types.UID) (string, attest.PromptTrust, bool) {
 	reqURL := (&url.URL{Scheme: "https", Host: peerAddr, Path: PathPromptPrefix + string(narUID)}).String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", false
+		return "", "", false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPeerResponseBodyBytes))
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	var out PromptResponse
-	if err := json.Unmarshal(body, &out); err != nil || out.Prompt == "" {
-		return "", false
+	if err := json.Unmarshal(body, &out); err != nil || !attest.HasVisiblePromptContent(out.Prompt) {
+		return "", "", false
 	}
-	return out.Prompt, true
+	trust := out.PromptTrust
+	switch trust {
+	case "", attest.PromptTrustUnverified, attest.PromptTrustVerified:
+	default:
+		trust = attest.PromptTrustUnverified
+	}
+	return out.Prompt, trust, true
 }
 
 // DeletePrompt immediately wipes narUID from the local PromptStore (when configured).

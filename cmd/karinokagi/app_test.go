@@ -793,7 +793,7 @@ func TestWireManager(t *testing.T) {
 		}
 	})
 
-	t.Run("llm mode without human notifier wires cleanly without consumer runnable", func(t *testing.T) {
+	t.Run("llm mode without human notifier is rejected at startup", func(t *testing.T) {
 		certDir := writeTestCertBundle(t)
 		cfg := validTestConfig(t, certDir)
 		cfg.ReviewMode = config.ReviewModeLLM
@@ -803,8 +803,28 @@ func TestWireManager(t *testing.T) {
 
 		mgr := newFakeManager(t)
 		err := WireManager(t.Context(), cfg, logging.NewLogger(io.Discard, slog.LevelError), mgr)
-		if err != nil {
-			t.Fatalf("WireManager(llm) error = %v", err)
+		if err == nil {
+			t.Fatal("WireManager(llm, no notifier) accepted llm mode without a human notifier (ask-human escalation cannot reach a human)")
+		}
+	})
+
+	// P8 contract adaptation: REVIEW_MODE=llm exposes the three-action reviewer
+	// contract, so ask-human without a notifier is a notification black hole.
+	// WireManager now REJECTS llm mode without a successfully constructed
+	// notifier (PLAN.md 5.5 / ADR 0016 section 4); the previous "wires cleanly
+	// without consumer runnable" expectation encoded the pre-hardening contract.
+	// The consumer-runnable topology check is preserved via the with-notifier
+	// control subtest below.
+	t.Run("llm mode with notifier wires cleanly with dispatcher consumer runnable", func(t *testing.T) {
+		certDir := writeTestCertBundle(t)
+		cfg := validTestConfig(t, certDir) // WebhookURL notifier configured
+		cfg.ReviewMode = config.ReviewModeLLM
+		cfg.LLMBaseURL = "https://llm.internal/v1"
+		cfg.LLMModel = "gpt-5-mini"
+
+		mgr := newFakeManager(t)
+		if err := WireManager(t.Context(), cfg, logging.NewLogger(io.Discard, slog.LevelError), mgr); err != nil {
+			t.Fatalf("WireManager(llm, webhook notifier) error = %v", err)
 		}
 
 		var leaderCount int
@@ -813,9 +833,9 @@ func TestWireManager(t *testing.T) {
 				leaderCount++
 			}
 		}
-		// Leader-elected: NAR reconciler controller + Sweeper only (no dispatcher RunConsumers).
-		if leaderCount != 2 {
-			t.Errorf("leader-elected runnables in llm-without-notifier mode = %d, want 2", leaderCount)
+		// Leader-elected: NAR reconciler controller, Sweeper, Dispatcher RunConsumers (3).
+		if leaderCount != 3 {
+			t.Errorf("leader-elected runnables in llm-with-notifier mode = %d, want 3", leaderCount)
 		}
 	})
 	t.Run("nil arguments fail closed", func(t *testing.T) {
@@ -1056,15 +1076,15 @@ func writeTestCertBundle(t *testing.T) string {
 		t.Fatalf("generate key: %v", err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "karinokagi-peer.karinokagi.svc"},
-		DNSNames:     []string{"karinokagi-peer.karinokagi.svc", "localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		IsCA:         true,
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "karinokagi-peer.karinokagi.svc"},
+		DNSNames:              []string{"karinokagi-peer.karinokagi.svc", "localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IsCA:                  true,
 		BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
@@ -1204,18 +1224,18 @@ func newFakeManager(t *testing.T) *fakeManager {
 	}
 }
 
-func (m *fakeManager) GetClient() client.Client               { return m.cl }
-func (m *fakeManager) GetAPIReader() client.Reader            { return m.cl }
-func (m *fakeManager) GetCache() cache.Cache                  { return m.cache }
-func (m *fakeManager) GetScheme() *runtime.Scheme             { return m.scheme }
+func (m *fakeManager) GetClient() client.Client    { return m.cl }
+func (m *fakeManager) GetAPIReader() client.Reader { return m.cl }
+func (m *fakeManager) GetCache() cache.Cache       { return m.cache }
+func (m *fakeManager) GetScheme() *runtime.Scheme  { return m.scheme }
 func (m *fakeManager) GetWebhookServer() webhook.Server {
 	if m.webhookSrv == nil {
 		return nil
 	}
 	return m.webhookSrv
 }
-func (m *fakeManager) GetRESTMapper() meta.RESTMapper         { return m.mapper }
-func (m *fakeManager) GetLogger() logr.Logger                 { return m.logger }
+func (m *fakeManager) GetRESTMapper() meta.RESTMapper { return m.mapper }
+func (m *fakeManager) GetLogger() logr.Logger         { return m.logger }
 func (m *fakeManager) GetControllerOptions() ctrlconfig.Controller {
 	skip := true
 	return ctrlconfig.Controller{SkipNameValidation: &skip}
@@ -1240,3 +1260,44 @@ func (m *fakeManager) AddReadyzCheck(name string, check healthz.Checker) error {
 }
 
 var _ = types.UID("")
+
+// PLAN.md Section 3.6 item 3 (Stage B) — startup composition-root contract:
+// REVIEW_MODE=llm exposes the three-action reviewer contract (allow/deny/
+// ask-human), so it MUST NOT start without an active human notifier; otherwise
+// ask-human escalation becomes a notification black hole (unnotified
+// PendingReview). [INTENDED-FAILURE]: today WireManager accepts llm mode with
+// no notifier at all.
+func TestWireManagerLLMModeRequiresHumanNotifier(t *testing.T) {
+	certDir := writeTestCertBundle(t)
+
+	t.Run("llm mode without any notifier is rejected", func(t *testing.T) {
+		cfg := validTestConfig(t, certDir)
+		cfg.ReviewMode = config.ReviewModeLLM
+		cfg.WebhookURL = ""
+		cfg.LLMBaseURL = "https://llm.internal/v1"
+		cfg.LLMModel = "gpt-5-mini"
+		if cfg.HasHumanNotifier() {
+			t.Fatalf("test setup: notifier unexpectedly configured")
+		}
+
+		mgr := newFakeManager(t)
+		err := WireManager(t.Context(), cfg, logging.NewLogger(io.Discard, slog.LevelError), mgr)
+		if err == nil {
+			t.Fatal("[INTENDED-FAILURE] WireManager accepted REVIEW_MODE=llm without any human notifier (ask-human escalation cannot reach a human)")
+		}
+	})
+
+	t.Run("llm mode with notifier wires cleanly (control)", func(t *testing.T) {
+		// [REGRESSION] control: with a configured notifier the llm composition
+		// root must keep working.
+		cfg := validTestConfig(t, certDir)
+		cfg.ReviewMode = config.ReviewModeLLM
+		cfg.LLMBaseURL = "https://llm.internal/v1"
+		cfg.LLMModel = "gpt-5-mini"
+
+		mgr := newFakeManager(t)
+		if err := WireManager(t.Context(), cfg, logging.NewLogger(io.Discard, slog.LevelError), mgr); err != nil {
+			t.Errorf("[REGRESSION] WireManager(llm, webhook notifier) error = %v", err)
+		}
+	})
+}
