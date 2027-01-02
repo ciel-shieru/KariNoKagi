@@ -39,7 +39,7 @@ type VerifiedCaller struct {
 	SessionID      string
 	UserPrompt     string // populated in RAM only for request_network_access; never persisted
 	// PromptTrust is the server-derived prompt-provenance trust level copied
-	// from the consumed attestation record (ADR 0014 §2). The trust level is
+	// from the consumed attestation record (ADR 0016 §2). The trust level is
 	// not secret (only the prompt text is) and MAY be rendered by the redacting
 	// formatters below; UserPrompt stays redacted.
 	PromptTrust PromptTrust

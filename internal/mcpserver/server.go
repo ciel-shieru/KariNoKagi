@@ -65,10 +65,10 @@ const (
 	// humanEscalationUnavailableMessage denies any human escalation that cannot
 	// reach a human (no constructed notifier). Static and non-sensitive: it
 	// never reflects prompts, notifier internals, or untrusted input (PLAN.md
-	// 3.6 item 7 / ADR 0014 §4).
+	// 3.6 item 7 / ADR 0016 §4).
 	humanEscalationUnavailableMessage = "request denied: human escalation unavailable"
 	// missingPromptProvenance* apply the deterministic server-side prompt-provenance
-	// trust rules (ADR 0014 §3; PLAN.md §5.1 WP1): Missing provenance is NEVER
+	// trust rules (ADR 0016 §3; PLAN.md §5.1 WP1): Missing provenance is NEVER
 	// allow-routable. Static and non-sensitive: they never reflect prompts or
 	// untrusted input (AGENTS.md rules 1-2).
 	missingPromptProvenanceDenyMessage = "request denied: missing prompt provenance does not permit automatic allow"
@@ -79,7 +79,7 @@ const (
 	missingPromptProvenanceEscalationReason = "missing prompt provenance: automatic allow not permitted"
 	// llmItemsCapExceededDenyMessage is the static deny reason when the
 	// validated request expands to more permission items than the reviewer can
-	// assess (ADR 0014 §6: deterministic fail-closed deny — never truncation,
+	// assess (ADR 0016 §6: deterministic fail-closed deny — never truncation,
 	// never ask-human: escalation-DoS avoidance). Static and non-sensitive:
 	// it never reflects prompts, item evidence, or untrusted input
 	// (AGENTS.md rules 1-2).
@@ -118,7 +118,7 @@ type Dependencies struct {
 	// HumanEscalationAvailable reports whether the composition root (WireManager)
 	// successfully CONSTRUCTED a human notification provider. When false, no
 	// ask-human escalation can reach a human, so runHumanReview denies with a
-	// static reason BEFORE any NAR creation (PLAN.md 3.6 item 7 / ADR 0014 §4).
+	// static reason BEFORE any NAR creation (PLAN.md 3.6 item 7 / ADR 0016 §4).
 	HumanEscalationAvailable bool
 }
 
@@ -471,7 +471,7 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 	// 5. Execute configured review mode.
 	switch s.cfg.ReviewMode {
 	case config.ReviewModeLLM:
-		// Stage P10b item-level completeness (WP4; ADR 0014 §6; PLAN.md §§3.5,
+		// Stage P10b item-level completeness (WP4; ADR 0016 §6; PLAN.md §§3.5,
 		// 5.4): the server — never the model — derives the expected permission
 		// item set from the VALIDATED NAR and enforces the assessment cap
 		// BEFORE the reviewer call. An over-cap cross-product is a
@@ -495,7 +495,7 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 			PromptTrust: caller.PromptTrust,
 		})
 		// Stage P10b item-level aggregation + prompt-trust routing at the
-		// server decision point (WP4/WP1 server side; ADR 0014 §3/§6; PLAN.md
+		// server decision point (WP4/WP1 server side; ADR 0016 §3/§6; PLAN.md
 		// §§3.5, 5.4). A decision that engaged the item contract (non-nil
 		// Items, including an empty slice) is aggregated deterministically
 		// against the server-derived expected item set: exact item-set match
@@ -536,7 +536,7 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 		}
 		switch decision.Action {
 		case llm.ActionAllow:
-			// Global prompt-provenance trust routing (ADR 0014 §3; PLAN.md §5.1
+			// Global prompt-provenance trust routing (ADR 0016 §3; PLAN.md §5.1
 			// WP1): for item-less (legacy) decisions only Missing provenance can
 			// veto an allow at this level; item-mode decisions have already had
 			// the full trust rules applied by the aggregation above.
@@ -561,7 +561,7 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 }
 
 // routePromptTrustAllow applies the deterministic server-side prompt-provenance
-// trust rules to a would-be automatic allow (ADR 0014 §3; PLAN.md §5.1 WP1).
+// trust rules to a would-be automatic allow (ADR 0016 §3; PLAN.md §5.1 WP1).
 // It returns nil when the allow stands, or the converted terminal result:
 //
 //   - Missing provenance is NEVER allowed. The would-be allow converts to
@@ -672,7 +672,7 @@ func (s *Server) runHumanReview(
 	llmEscalationReason string,
 ) *mcp.CallToolResult {
 	// FAIL CLOSED: ask-human that cannot reach a human is NEVER a PendingReview
-	// (PLAN.md 3.6 item 7 / ADR 0014 §4): when the composition root did not
+	// (PLAN.md 3.6 item 7 / ADR 0016 §4): when the composition root did not
 	// construct a human notification provider, deny statically BEFORE any NAR
 	// creation. This covers both the ordinary LLM ActionAskHuman path and the
 	// LLM_ERROR_FALLBACK=ask-human path; no PendingReview, no prompt in the
@@ -687,7 +687,7 @@ func (s *Server) runHumanReview(
 	}
 
 	// FAIL CLOSED: a human review without prompt evidence must NEVER become a
-	// PendingReview (PLAN.md 3.7 / ADR 0014 §5): deny statically BEFORE any
+	// PendingReview (PLAN.md 3.7 / ADR 0016 §5): deny statically BEFORE any
 	// NAR creation — no evidence-less human review can exist.
 	if userPrompt == "" {
 		s.logger.Warn("denying human review without prompt evidence",

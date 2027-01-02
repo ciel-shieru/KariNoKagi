@@ -2,7 +2,7 @@ package attest_test
 
 // =============================================================================
 // CONTRACT: PromptStore capacity fails closed; prompts stay RAM-only (PLAN.md
-// §3.7 items 5-6 and 9, ADR 0014 §5). Pins the Stage E production API
+// §3.7 items 5-6 and 9, ADR 0016 §5). Pins the Stage E production API
 // (PLAN §1.1); the 'hardening' build tag was removed when Stage E landed and
 // these tests now run in the default suite.
 //
@@ -54,7 +54,7 @@ import (
 const promptContractMarker = "SYNTHETIC_PROMPT_STORE_CONTRACT_MARKER_91"
 
 // TestPromptStorePutReturnsTypedCapacityError covers PLAN 3.7 items 1-2 +
-// ADR 0014 §5: a store at capacity rejects a new prompt with the typed
+// ADR 0016 §5: a store at capacity rejects a new prompt with the typed
 // ErrPromptStoreCapacity after purging expired entries; it never evicts an
 // unexpired prompt; every existing pending-review prompt remains retrievable;
 // and a failed Put leaves no partial entry.

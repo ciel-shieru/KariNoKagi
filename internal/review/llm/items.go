@@ -1,7 +1,7 @@
 package llm
 
 // =============================================================================
-// Per-permission item assessments (WP4; ADR 0014 §6; PLAN.md §§3.5, 5.4).
+// Per-permission item assessments (WP4; ADR 0016 §6; PLAN.md §§3.5, 5.4).
 //
 // The server — never the model — derives the complete expected permission
 // item set from the VALIDATED NetworkAccessRequest before prompt construction
@@ -35,7 +35,7 @@ import (
 )
 
 // MaxAssessedItems is the inclusive cap on the number of per-permission item
-// assessments the reviewer processes (ADR 0014 §6). An expected item count
+// assessments the reviewer processes (ADR 0016 §6). An expected item count
 // above the cap resolves to a DETERMINISTIC DENY with a static reason —
 // never truncation (which could approve a subset) and never ask-human (large
 // cross-products must not become an escalation-DoS vector). Enforcement
@@ -257,7 +257,7 @@ const (
 )
 
 // AggregateDecision applies the deterministic, order-independent trust and
-// support rules of ADR 0014 §3/§6 and PLAN 3.5 items 5-9 to a parsed
+// support rules of ADR 0016 §3/§6 and PLAN 3.5 items 5-9 to a parsed
 // decision against the server-derived expected item set. Rule order is
 // literal:
 //
@@ -355,7 +355,7 @@ func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptT
 		if trust == attest.PromptTrustMissing {
 			// Missing provenance NEVER allows: convert the would-be allow to
 			// escalation; the mcpserver layer denies statically because there
-			// is no prompt evidence to retain (ADR 0014 §3/§5).
+			// is no prompt evidence to retain (ADR 0016 §3/§5).
 			return Decision{Action: ActionAskHuman, Justification: missingTrustEscalateReason, Items: parsed.Items}
 		}
 		return Decision{Action: ActionAllow, Justification: parsed.Justification, Items: parsed.Items}

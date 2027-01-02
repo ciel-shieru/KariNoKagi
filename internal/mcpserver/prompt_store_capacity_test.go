@@ -1,7 +1,7 @@
 package mcpserver
 
 // PromptStore capacity fail-closed coordination (PLAN.md 3.7 items 5-6,
-// ADR 0014 §5): runHumanReview treats a PromptStore.Put failure as fail-
+// ADR 0016 §5): runHumanReview treats a PromptStore.Put failure as fail-
 // closed — it cleanly removes the untransitioned empty-phase NAR and
 // returns a static deny. NO PendingReview is created without its prompt
 // evidence stored in RAM, and an evidence-less human review is denied

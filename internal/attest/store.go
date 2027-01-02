@@ -51,7 +51,7 @@ type Record struct {
 	SessionID          string    `json:"session_id"`
 	UserPrompt         string    `json:"user_prompt,omitempty"`
 	// PromptTrust is the server-derived prompt-provenance trust level stamped
-	// by HandleAttest (ADR 0014 §2). It is not secret (only the prompt text is)
+	// by HandleAttest (ADR 0016 §2). It is not secret (only the prompt text is)
 	// and crosses the peer mesh on the record wire payload so trust always
 	// follows the evidence; consumers fail closed on absence or mismatch.
 	PromptTrust PromptTrust `json:"prompt_trust"`

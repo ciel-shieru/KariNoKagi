@@ -1,7 +1,7 @@
 package llm
 
 // =============================================================================
-// PRIVACY REGRESSION SUITE (PLAN.md §5.8 WP8; watch-out 18; ADR 0014).
+// PRIVACY REGRESSION SUITE (PLAN.md §5.8 WP8; watch-out 18; ADR 0016).
 //
 // Synthetic markers only (watch-out 25). These tests close the WP8 gaps the
 // Stage B/C suites do not already pin:

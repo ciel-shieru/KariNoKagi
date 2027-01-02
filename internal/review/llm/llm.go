@@ -3,7 +3,7 @@
 // (/responses) wire protocols with prompt-injection delimiter hardening.
 // evidence-bounded forwarding of captured prompt evidence, server-derived
 // per-permission item assessments (items.go), and deterministic trust-aware
-// decision aggregation (ADR 0014; PLAN.md LLM Reviewer Hardening §§3.5, 5.2-
+// decision aggregation (ADR 0016; PLAN.md LLM Reviewer Hardening §§3.5, 5.2-
 // 5.4).
 package llm
 
@@ -79,7 +79,7 @@ type Decision struct {
 	Action        Action `json:"action"`
 	Justification string `json:"justification"`
 	// Items carries the model's per-permission assessments when the decision
-	// includes the items array (ADR 0014 §6). It is nil for the legacy
+	// includes the items array (ADR 0016 §6). It is nil for the legacy
 	// two-key shape; a non-nil slice (including an empty one) means the model
 	// engaged the item contract and the decision must be aggregated against
 	// the server-derived expected item set before any trust is placed in it.
@@ -98,7 +98,7 @@ type ReviewInput struct {
 	NAR        *v1alpha1.NetworkAccessRequest
 	UserPrompt string
 	// PromptTrust is the server-derived prompt-provenance trust level of the
-	// captured prompt (ADR 0014 §2; attest.PromptTrust). It labels the
+	// captured prompt (ADR 0016 §2; attest.PromptTrust). It labels the
 	// provenance of the captured evidence in the reviewer prompt framing; the
 	// trust level itself is not secret and never carries prompt text. A
 	// zero/unknown value is presented as the weakest honest state (see
@@ -190,7 +190,7 @@ func (r *Reviewer) Review(ctx context.Context, input ReviewInput) Decision {
 	// WP4: the server derives the expected permission item set from the
 	// validated NAR BEFORE any LLM call. An over-cap cross-product is a
 	// deterministic static deny — never truncation, never escalation (ADR
-	// 0014 §6 escalation-DoS avoidance). Fallback stays false: this is a
+	// 0016 §6 escalation-DoS avoidance). Fallback stays false: this is a
 	// policy outcome, not an LLM failure; the endpoint is never called.
 	expected := BuildExpectedItems(input.NAR)
 	if len(expected) > MaxAssessedItems {
@@ -329,7 +329,7 @@ func justificationEchoesPrompt(text, promptEvidence string) bool {
 // BuildPrompts constructs the hardened system prompt and delimiter-isolated
 // user message for the Reviewer LLM.
 //
-// WP2 (PLAN 5.2 rules 1-10; ADR 0014 §3): the system prompt is STATIC with
+// WP2 (PLAN 5.2 rules 1-10; ADR 0016 §3): the system prompt is STATIC with
 // respect to request content — evidence framing, decision rules, and the
 // output contract can never be edited by request data (watch-out 17). The
 // user message carries only sanitized, evidence-bounded request data plus
@@ -433,7 +433,7 @@ func (r *Reviewer) BuildPrompts(input ReviewInput) (systemPrompt, userMessage st
 }
 
 // promptProvenanceLine renders the server-derived provenance line for the
-// captured prompt evidence section (ADR 0014 §3). It states the honest
+// captured prompt evidence section (ADR 0016 §3). It states the honest
 // attested trust state of the captured text; the fixed server-generated text
 // is safe to emit without untrusted-input sanitization.
 func promptProvenanceLine(trust attest.PromptTrust, hasPrompt bool) string {
@@ -582,7 +582,7 @@ func effectivePromptTrust(trust attest.PromptTrust, promptDelivered bool) attest
 
 // EffectivePromptTrust exposes the Review boundary's prompt-provenance trust
 // normalization so the mcpserver decision point applies IDENTICAL trust
-// routing to a reviewer decision (Stage P10b; ADR 0014 §3): a zero/unknown
+// routing to a reviewer decision (Stage P10b; ADR 0016 §3): a zero/unknown
 // level presents as Unverified when prompt evidence was delivered and
 // Missing otherwise; a stamped level is never upgraded. The prompt is used
 // only for the delivered-evidence bound (the same bounded sanitized form the
@@ -594,7 +594,7 @@ func EffectivePromptTrust(trust attest.PromptTrust, userPrompt string) attest.Pr
 // evidenceExcerptsIntact verifies every item evidence excerpt against the
 // EXACT sanitized prompt string the model received (sanitizedPromptEvidence):
 // no prompt delivered => any evidence is fabricated (fail closed); Missing
-// trust => evidence must be "" (defense in depth, ADR 0014 §3); otherwise
+// trust => evidence must be "" (defense in depth, ADR 0016 §3); otherwise
 // the excerpt must be a verbatim substring — no trimming, case folding, or
 // whitespace collapsing. NOTE: substring matching prevents fabricated
 // quotations and enforces structural completeness ONLY; it does NOT prove
@@ -946,7 +946,7 @@ var decisionLimits = jsonstrict.Limits{
 	MaxDepth:       maxDecisionJSONDepth,
 	MaxStringRunes: maxResponseBytes, // strings are bounded by MaxBytes anyway
 	// MaxItems is the structural array bound with headroom above the semantic
-	// per-permission item cap (ADR 0014 MaxAssessedItems = 128, enforced in
+	// per-permission item cap (ADR 0016 MaxAssessedItems = 128, enforced in
 	// parseStrictDecision and AggregateDecision).
 	MaxItems: 256,
 }

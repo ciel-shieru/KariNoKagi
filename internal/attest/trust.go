@@ -1,13 +1,13 @@
 package attest
 
 // PromptTrust is the server-derived prompt-provenance trust level stamped on
-// an attestation record (ADR 0014 §2; PLAN.md §3.1 item 5, §5.1 WP1). It is
+// an attestation record (ADR 0016 §2; PLAN.md §3.1 item 5, §5.1 WP1). It is
 // carried on Record and copied onto the resolved caller so every downstream
 // consumer (reviewer prompt framing, server-side trust routing) can consume
 // an explicit typed provenance state instead of an ambiguous string or a
 // forgotten boolean.
 //
-// IMPOSSIBILITY BOUNDARY (PLAN.md §2.4; ADR 0014 §§1-2): Kubernetes
+// IMPOSSIBILITY BOUNDARY (PLAN.md §2.4; ADR 0016 §§1-2): Kubernetes
 // TokenReview authenticates the CALLER — which Pod/ServiceAccount presented
 // the projected JWT — never the prompt body. The hook credential, the staged
 // prompt file and the POST /api/v1/attest submission all live inside the same
@@ -35,14 +35,14 @@ const (
 	// attestation: the field was absent or explicitly empty. An explicitly
 	// empty prompt carries no evidence and MUST stamp Missing rather than being
 	// promoted to an ambiguous state. Server-side trust routing MUST NEVER
-	// allow a Missing-provenance request (ADR 0014 §3).
+	// allow a Missing-provenance request (ADR 0016 §3).
 	PromptTrustMissing PromptTrust = "missing"
 	// PromptTrustUnverified means prompt bytes were captured in-agent by the
 	// harness hook and stored verbatim as claimed-task evidence. The server
 	// cannot distinguish them from agent-fabricated content. Under this state
 	// an allow is permitted only if every expected permission item is
 	// necessary_inference; explicit (prompt-citation) support is coerced to
-	// uncertain (item-level rules land with Stage P10; ADR 0014 §3).
+	// uncertain (item-level rules land with Stage P10; ADR 0016 §3).
 	PromptTrustUnverified PromptTrust = "unverified"
 	// PromptTrustVerified is RESERVED for the future trusted-witness
 	// architecture described above. No current-topology code path produces it;

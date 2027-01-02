@@ -13,7 +13,7 @@ var (
 	// ErrPromptStoreCapacity is returned by Put when the store is already at
 	// its configured maximum after purging expired entries. A live prompt
 	// belongs to an in-flight PendingReview NAR, so capacity exhaustion MUST
-	// fail closed instead of evicting live evidence (PLAN.md 3.7, ADR 0014).
+	// fail closed instead of evicting live evidence (PLAN.md 3.7, ADR 0016).
 	ErrPromptStoreCapacity = errors.New("prompt store at capacity")
 
 	// ErrPromptStoreInvalidInput is returned by Put for empty narUID, empty
@@ -100,7 +100,7 @@ func (s *PromptStore) StartJanitor(ctx context.Context, interval time.Duration) 
 // return ErrPromptStoreInvalidInput with nothing stored. At capacity the store
 // FIRST purges expired entries and THEN returns ErrPromptStoreCapacity without
 // storing anything: it NEVER evicts an unexpired entry, because a live prompt
-// belongs to an in-flight PendingReview NAR (PLAN.md 3.7, ADR 0014).
+// belongs to an in-flight PendingReview NAR (PLAN.md 3.7, ADR 0016).
 func (s *PromptStore) Put(narUID types.UID, prompt string, ttl time.Duration) error {
 	if narUID == "" || prompt == "" || ttl <= 0 {
 		return ErrPromptStoreInvalidInput

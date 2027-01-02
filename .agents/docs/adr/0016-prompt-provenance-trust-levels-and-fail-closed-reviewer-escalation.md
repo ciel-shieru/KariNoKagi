@@ -1,4 +1,4 @@
-# ADR 0014: Prompt-Provenance Trust Levels & Fail-Closed Reviewer Escalation
+# ADR 0016: Prompt-Provenance Trust Levels & Fail-Closed Reviewer Escalation
 
 - **Status:** Accepted
 - **Date:** 2027-01-02

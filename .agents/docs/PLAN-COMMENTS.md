@@ -171,9 +171,19 @@ This document records non-obvious architectural decisions, dependency/toolchain 
 
 ---
 
-## 14. LLM Reviewer Hardening Wave: Prompt Provenance, Strict Parsing, Escalation Reliability & Privacy Regression (ADR 0014; commits `2ca9d08`..`ba03d04`)
+## 14. ADR 0014 Unified Build Abstraction Wave: GHA Surface Restructure & Review Round 2 (2026-12-30)
 
-- **OpenCode assistant-output fallback removed after v1.18.x field verification (`ba03d04`, PLAN 5.7 / ADR 0014 adapter fix)**:
+- **Reusable-workflow caller-permission downgrade cap — a caller job's narrow permissions silently nullify the called workflow's declared scopes (B1, review round 2)**:
+  - Subtle bug class: GitHub's reusable-workflow semantics only allow the caller to **downgrade** the `GITHUB_TOKEN` permissions passed to a called workflow, never elevate them. `release.yaml`'s `build` caller job originally declared `permissions: contents: read`, so the called `build.yaml` image/chart jobs — despite declaring `packages: write` — received a read-only token in release mode, and every gated ghcr login / `docker/build-push-action` push / `helm push` would have failed 401/403. The failure mode is insidious in both directions: a callee's declared scopes can be silently capped (release-path-fatal), while both files still look correctly permissioned, and the direct push/PR mode (which never exercises those steps) stays green.
+  - Fail-closed by accident, release-path-fatal by design: nothing errors until the first registry write in release mode.
+  - **Fix + lesson:** the caller job must explicitly grant **every scope the called workflow needs** — `release.yaml`'s `build` job now declares `contents: read` + `packages: write` with an in-file comment citing the downgrade cap and the ADR 0014 trust model (explicit caller-side grant). When introducing any `workflow_call` consumer, audit the callee's job-level permission declarations and mirror them in the caller's `permissions:` block.
+  - Related round-2 finding (non-blocking): `README.md` still documented the retired `v*.*.*` tag-push signing model and its cosign `IDENTITY_REGEXP` carried a trailing `v` that broke verification for bare-semver releases like the repo's actual `0.0.1` — both corrected (identity regexp now ends `...release.yaml@refs/tags/`, matching bare and `v`-prefixed tags; signing identities remain `release.yaml`-based because signing happens in its publish job).
+
+---
+
+## 15. LLM Reviewer Hardening Wave: Prompt Provenance, Strict Parsing, Escalation Reliability & Privacy Regression (ADR 0016; commits `2ca9d08`..`ba03d04`)
+
+- **OpenCode assistant-output fallback removed after v1.18.x field verification (`ba03d04`, PLAN 5.7 / ADR 0016 adapter fix)**:
   - The OpenCode adapter (`deploy/hooks/opencode-plugin.ts`) previously fell back to assistant-authored fields when deriving the captured prompt. Verification against `@opencode-ai/plugin` v1.18.x (`Hooks["chat.message"]`) established that the documented hook input carries `sessionID/agent/model/messageID/variant` and NO prompt/text field, and the output's `message` is a `UserMessage` with no text field — message text lives in `parts` that MIX human text with system-injected synthetic parts. No documented field is provably and exclusively human-authored.
   - **Fix**: the adapter extracts ONLY explicitly supplied human input fields (`input.prompt` / `input.text`) and THROWS fail-closed when none is present; it never stages assistant/output content and never stages `""`. The shared hook (`karinokagi-hook.sh`) was hardened the same way: only the exact audited `"prompt"` field is accepted (assistant-ish `.message` and unproven `.input.prompt` fallbacks removed). Pinned by `test_hooks_part2.sh` suite 2 (both adapters must fail closed on assistant-only payloads).
 - **Outer attest envelope duplicate/case-folded gap fixed via `internal/jsonstrict` (`d19365d`)**:
@@ -182,7 +192,7 @@ This document records non-obvious architectural decisions, dependency/toolchain 
 - **PromptStore silently evicted live review evidence (`883c02c`)**:
   - `attest.PromptStore.Put` evicted the soonest-expiring entry at capacity, which could destroy the prompt evidence of a LIVE `PendingReview` NAR — the human card would then render no evidence for a request still awaiting decision (PLAN §2.7).
   - **Fix**: `Put` purges expired entries and THEN returns the typed `ErrPromptStoreCapacity` without evicting live entries; `runHumanReview` treats a `Put` failure as fail-closed: cleanly remove the untransitioned empty-phase NAR and return a static deny — never an evidence-less `PendingReview`. Pinned by `prompt_store_capacity_test.go`, `prompt_store_contract_hardening_test.go`, and `mcpserver/prompt_store_capacity_test.go`.
-- **Ask-human was a potential notification black hole (`8e132cf`, ADR 0014 §4 / watch-out 16)**:
+- **Ask-human was a potential notification black hole (`8e132cf`, ADR 0016 §4 / watch-out 16)**:
   - `REVIEW_MODE=alert` was rejected at startup without a human notifier, but `REVIEW_MODE=llm` was not — a successful `ActionAskHuman` (or `LLM_ERROR_FALLBACK=ask-human`) could create a `PendingReview` NAR even when no notifier could be constructed, stranding the request forever with nobody alerted. `EffectiveLLMErrorFallback()` already degraded ask-human→deny for the FALLBACK path, but the ordinary successful-ask-human path had no guarantee.
   - **Fix**: startup validation requires a successfully CONSTRUCTED notifier (`dispatcher.HasProviders()`, not merely a config string) for BOTH review modes (`cmd/karinokagi/app.go`), and `runHumanReview` denies with a static reason BEFORE any NAR creation when `Dependencies.HumanEscalationAvailable` is false at runtime. Pinned by `trust_routing_hardening_test.go` + `mcpserver_test.go` (`TestLLMAskHumanWithoutNotifierFailsClosed`).
 - **BSD/macOS coreutils portability traps in the hook staging path (`65f1029`, re-confirmed during hardening)**:

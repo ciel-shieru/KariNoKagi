@@ -106,9 +106,9 @@ This reviewer owns the **authorization decision path**: whether a request is val
 
 ---
 
-## Section 3: Reviewer Hardening Wave (LLM Reviewer Hardening PLAN; ADR 0014)
+## Section 3: Reviewer Hardening Wave (LLM Reviewer Hardening PLAN; ADR 0016)
 
-This section records what changed in the authorization decision path during the reviewer-hardening effort (commits `2ca9d08`.. `ba03d04` on the hardening branch; Stage B/C tests landed test-first: `355d67d`, `5407b7f`, `22ff4f9`, `71bbc72`), and the WP8 privacy re-verification results required by PLAN §5.8. The authoritative rationale lives in [ADR 0014](./adr/0014-prompt-provenance-trust-levels-and-fail-closed-reviewer-escalation.md); the corrected trust model lives in [SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md](./SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) §1.1.
+This section records what changed in the authorization decision path during the reviewer-hardening effort (commits `2ca9d08`.. `ba03d04` on the hardening branch; Stage B/C tests landed test-first: `355d67d`, `5407b7f`, `22ff4f9`, `71bbc72`), and the WP8 privacy re-verification results required by PLAN §5.8. The authoritative rationale lives in [ADR 0016](./adr/0016-prompt-provenance-trust-levels-and-fail-closed-reviewer-escalation.md); the corrected trust model lives in [SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md](./SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) §1.1.
 
 ### 3.1 Reviewer prompt structure (WP2; `llm.Reviewer.BuildPrompts`)
 

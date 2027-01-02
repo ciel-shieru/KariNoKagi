@@ -811,7 +811,7 @@ func TestWireManager(t *testing.T) {
 	// P8 contract adaptation: REVIEW_MODE=llm exposes the three-action reviewer
 	// contract, so ask-human without a notifier is a notification black hole.
 	// WireManager now REJECTS llm mode without a successfully constructed
-	// notifier (PLAN.md 5.5 / ADR 0014 section 4); the previous "wires cleanly
+	// notifier (PLAN.md 5.5 / ADR 0016 section 4); the previous "wires cleanly
 	// without consumer runnable" expectation encoded the pre-hardening contract.
 	// The consumer-runnable topology check is preserved via the with-notifier
 	// control subtest below.

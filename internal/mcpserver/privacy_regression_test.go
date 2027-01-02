@@ -1,7 +1,7 @@
 package mcpserver
 
 // =============================================================================
-// PRIVACY REGRESSION SUITE (PLAN.md §5.8 WP8; watch-out 18; ADR 0014).
+// PRIVACY REGRESSION SUITE (PLAN.md §5.8 WP8; watch-out 18; ADR 0016).
 //
 // Synthetic markers only (watch-out 25): every marker below is fabricated
 // test data and must NEVER appear in any production sink. Each scenario runs

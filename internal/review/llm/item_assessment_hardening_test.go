@@ -2,7 +2,7 @@ package llm
 
 // =============================================================================
 // CONTRACT: LLM item-level evidence + decision aggregation (PLAN.md §3.5
-// items 1-12, ADR 0014 §6). Internal test file: parseStrictDecision is
+// items 1-12, ADR 0016 §6). Internal test file: parseStrictDecision is
 // unexported. Written against the PROPOSED Stage E production API (PLAN §1.1);
 // carries the 'hardening' build tag and MUST NOT compile until Stage E lands.
 // Every [PROPOSED] symbol below does not exist yet.
@@ -47,11 +47,11 @@ package llm
 //     Deterministic and order-independent pipeline:
 //     (1) exact item-set match — missing/duplicate/extra/mutated ids -> fail
 //         closed (deny);
-//     (2) trust coercion (ADR 0014 §3):
+//     (2) trust coercion (ADR 0016 §3):
 //         Missing    -> NEVER allow; a would-be allow is converted to ask-human
 //                      here, and the mcpserver escalation layer must then deny
 //                      with a static reason because there is no prompt evidence
-//                      to retain (no evidence-less PendingReview, ADR 0014 §5);
+//                      to retain (no evidence-less PendingReview, ADR 0016 §5);
 //         Unverified -> allow permitted only if EVERY expected item is
 //                      necessary_inference; explicit (prompt-citation) support
 //                      is coerced to uncertain;
@@ -77,7 +77,7 @@ package llm
 //   completeness ONLY — it does NOT prove the semantic conclusion is correct.
 //
 //   The reviewer prompt tag <verified_user_prompt> is renamed
-//   <captured_user_prompt> with an explicit provenance line (ADR 0014 §3).
+//   <captured_user_prompt> with an explicit provenance line (ADR 0016 §3).
 // =============================================================================
 
 import (
@@ -352,7 +352,7 @@ func TestAggregateDecisionItemSetExactMatch(t *testing.T) {
 }
 
 // TestAggregateDecisionSupportAndTrustRules covers PLAN 3.5 items 5-9 and the
-// ADR 0014 §3 trust routing rules inside the deterministic aggregator.
+// ADR 0016 §3 trust routing rules inside the deterministic aggregator.
 func TestAggregateDecisionSupportAndTrustRules(t *testing.T) {
 	t.Parallel()
 
@@ -398,7 +398,7 @@ func TestAggregateDecisionSupportAndTrustRules(t *testing.T) {
 		})
 	}
 
-	// Missing trust NEVER allows, whatever the model claims. Per ADR 0014 §3 the
+	// Missing trust NEVER allows, whatever the model claims. Per ADR 0016 §3 the
 	// routing layer converts a would-be allow to ask-human; the mcpserver
 	// escalation layer then MUST deny with a static reason because there is no
 	// prompt evidence to retain (no evidence-less PendingReview). This aggregator
@@ -431,7 +431,7 @@ func TestAggregateDecisionSupportAndTrustRules(t *testing.T) {
 }
 
 // TestAggregateDecisionMaxAssessedItemsBound covers PLAN 3.5 item 10 and
-// ADR 0014 §6: expected item count > MaxAssessedItems resolves to a
+// ADR 0016 §6: expected item count > MaxAssessedItems resolves to a
 // deterministic deny with a static reason — never truncation (which could
 // approve a subset) and never ask-human (escalation-DoS vector).
 func TestAggregateDecisionMaxAssessedItemsBound(t *testing.T) {
@@ -676,7 +676,7 @@ func overCapItems(count int) string {
 	return strings.Join(items, ",")
 }
 
-// TestBuildPromptsCapturedUserPromptTag covers ADR 0014 §3: the reviewer prompt
+// TestBuildPromptsCapturedUserPromptTag covers ADR 0016 §3: the reviewer prompt
 // tag <verified_user_prompt> is renamed <captured_user_prompt> with an explicit
 // provenance line, so the model is never told unverified text is verified.
 func TestBuildPromptsCapturedUserPromptTag(t *testing.T) {

@@ -1,7 +1,7 @@
 package notifier_test
 
 // =============================================================================
-// PRIVACY REGRESSION SUITE (PLAN.md §5.8 WP8; watch-out 18; ADR 0014).
+// PRIVACY REGRESSION SUITE (PLAN.md §5.8 WP8; watch-out 18; ADR 0016).
 //
 // Synthetic markers only (watch-out 25). The notifier plane is one of the
 // sinks the privacy invariants name: the captured user prompt and item

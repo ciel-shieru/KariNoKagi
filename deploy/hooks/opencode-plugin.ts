@@ -5,7 +5,7 @@
  * shared karinokagi-hook.sh helper via execFileSync (no shell interpolation)
  * and fails closed on any error.
  *
- * Prompt provenance (PLAN 5.7 / ADR 0014): verified against the supported
+ * Prompt provenance (PLAN 5.7 / ADR 0016): verified against the supported
  * OpenCode plugin API (@opencode-ai/plugin v1.18.x, Hooks["chat.message"]):
  * the documented hook input carries sessionID/agent/model/messageID/variant
  * and NO prompt/text field, and the output's message is a UserMessage with no

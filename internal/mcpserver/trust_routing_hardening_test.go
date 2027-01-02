@@ -2,7 +2,7 @@ package mcpserver
 
 // =============================================================================
 // CONTRACT: Human-escalation availability + prompt-trust routing (PLAN.md
-// §3.6 items 5-7, §3.7 items 5-6, ADR 0014 §§3-5). Written against the
+// §3.6 items 5-7, §3.7 items 5-6, ADR 0016 §§3-5). Written against the
 // proposed Stage E production API (PLAN §1.1) and LANDED by Stage E5b
 // (Phase P10b): every symbol below now exists in production code —
 // Dependencies.HumanEscalationAvailable guards runHumanReview before any NAR
@@ -198,7 +198,7 @@ func assertNoApprovedNARs(t *testing.T, k8sClient client.Client) {
 }
 
 // TestHumanEscalationGuardDeniesBeforeNARCreation covers PLAN 3.6 item 7 +
-// ADR 0014 §4: with HumanEscalationAvailable=false, runHumanReview denies with
+// ADR 0016 §4: with HumanEscalationAvailable=false, runHumanReview denies with
 // a static reason BEFORE any NAR creation — zero NARs, zero PendingReview,
 // static deny result, no prompt leak in the result.
 func TestHumanEscalationGuardDeniesBeforeNARCreation(t *testing.T) {
@@ -373,10 +373,10 @@ func TestLLMErrorFallbackAskHumanWithNotifierCreatesOneReview(t *testing.T) {
 	assertNoApprovedNARs(t, k8sClient)
 }
 
-// TestTrustRoutingMissingNeverAllows covers ADR 0014 §3 Missing provenance:
+// TestTrustRoutingMissingNeverAllows covers ADR 0016 §3 Missing provenance:
 // a would-be allow is NEVER approved. With no prompt evidence to retain, the
 // escalation layer must not create an evidence-less PendingReview either
-// (ADR 0014 §5): the observable outcome is a static fail-closed deny with no
+// (ADR 0016 §5): the observable outcome is a static fail-closed deny with no
 // Approved and no PendingReview NAR, regardless of notifier availability.
 func TestTrustRoutingMissingNeverAllows(t *testing.T) {
 	t.Parallel()
@@ -486,7 +486,7 @@ func fmtSprintEscalation(escalation bool) string {
 	return "escalation unavailable"
 }
 
-// TestTrustRoutingUnverified covers ADR 0014 §3 Unverified provenance: allow
+// TestTrustRoutingUnverified covers ADR 0016 §3 Unverified provenance: allow
 // is permitted only if EVERY expected item is necessary_inference; any
 // explicit (prompt-citation) support is coerced to uncertain -> ask-human
 // (escalation available) or static deny; any unsupported item denies.
@@ -726,7 +726,7 @@ func TestTrustRoutingVerifiedFullSemantics(t *testing.T) {
 }
 
 // TestPromptStorePutFailureNoPendingReview covers PLAN 3.7 items 5-6 +
-// ADR 0014 §5: when PromptStore.Put fails at capacity (typed capacity error,
+// ADR 0016 §5: when PromptStore.Put fails at capacity (typed capacity error,
 // purge-then-fail, never evicting live evidence), runHumanReview cleanly
 // removes the untransitioned empty-phase NAR and returns a static fail-closed
 // deny. NO PendingReview, no evidence-less human review, no prompt leak.
@@ -761,7 +761,7 @@ func TestPromptStorePutFailureNoPendingReview(t *testing.T) {
 	if uids := drainPendingAfter(pendingCh, 500*time.Millisecond); len(uids) != 0 {
 		t.Errorf("SECURITY VIOLATION: evidence-less PendingReview created on Put failure: %v", uids)
 	}
-	// Planner choice (ADR 0014 §5): the untransitioned empty-phase NAR is cleanly
+	// Planner choice (ADR 0016 §5): the untransitioned empty-phase NAR is cleanly
 	// removed; a static fail-closed deny result is returned instead.
 	if nars := listTrustRoutingNARs(t, k8sClient); len(nars) != 0 {
 		t.Errorf("untransitioned NAR not removed after Put failure: %d NAR(s) remain", len(nars))

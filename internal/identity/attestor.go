@@ -254,7 +254,7 @@ func (a *OutOfBandHookAttestor) ResolveDirectToken(ctx context.Context, bearerTo
 	}
 
 	// A direct bearer resolution carries no attestation and therefore no
-	// prompt evidence: Missing provenance (ADR 0014 §2).
+	// prompt evidence: Missing provenance (ADR 0016 §2).
 	return &VerifiedCaller{
 		Namespace:      ns,
 		PodName:        podName,
@@ -400,7 +400,7 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Prompt-provenance trust stamping (ADR 0014 §2): a non-empty user_prompt
+	// Prompt-provenance trust stamping (ADR 0016 §2): a non-empty user_prompt
 	// on request_network_access is in-agent CAPTURED evidence and stamps
 	// Unverified; an absent or explicitly empty user_prompt carries no evidence
 	// and stamps Missing (never one ambiguous state for all three provenances).
@@ -504,7 +504,7 @@ func (a *OutOfBandHookAttestor) ResolveMCPCall(ctx context.Context, _ *http.Requ
 		return nil, fmt.Errorf("%w: unexpected user_prompt on non-request tool", attest.ErrInvalidInput)
 	}
 
-	// Prompt-provenance trust copying (ADR 0014 §2): the stamped trust level
+	// Prompt-provenance trust copying (ADR 0016 §2): the stamped trust level
 	// transfers verbatim onto the resolved caller together with the exact
 	// attested prompt bytes. Fail closed on absence or mismatch: an unstamped
 	// record (legacy peer replica or direct store insertion) normalizes to

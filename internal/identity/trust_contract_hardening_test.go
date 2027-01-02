@@ -1,7 +1,7 @@
 package identity_test
 
 // =============================================================================
-// CONTRACT: Prompt-provenance trust metadata (PLAN.md §3.1 items 5-13, ADR 0014).
+// CONTRACT: Prompt-provenance trust metadata (PLAN.md §3.1 items 5-13, ADR 0016).
 // These tests pin the Stage E WP1 production API (PLAN §1.1). The 'hardening'
 // build tag was removed when Stage E WP1 landed: they now run in the default
 // suite and the symbols they reference exist.
@@ -20,7 +20,7 @@ package identity_test
 //   identity.VerifiedCaller gains field: PromptTrust PromptTrust          [PROPOSED]
 //     (redaction LogValue/String/GoString keep redacting UserPrompt unchanged)
 //
-//   Semantics (ADR 0014 §§1-3):
+//   Semantics (ADR 0016 §§1-3):
 //   - HandleAttest stamps PromptTrustUnverified iff a non-empty user_prompt is
 //     present on a request_network_access attestation, PromptTrustMissing
 //     otherwise. An explicitly empty user_prompt carries no evidence and stamps
@@ -187,7 +187,7 @@ func TestPromptTrustStatesAreDistinctTypedValues(t *testing.T) {
 		}
 	}
 
-	// Exact contract vocabulary (ADR 0014 §2).
+	// Exact contract vocabulary (ADR 0016 §2).
 	if identity.PromptTrustMissing != identity.PromptTrust("missing") {
 		t.Errorf("PromptTrustMissing = %q, want missing", identity.PromptTrustMissing)
 	}
@@ -199,7 +199,7 @@ func TestPromptTrustStatesAreDistinctTypedValues(t *testing.T) {
 	}
 }
 
-// TestHandleAttestStampsTrustLevel covers PLAN 3.1 item 5 + ADR 0014 §2
+// TestHandleAttestStampsTrustLevel covers PLAN 3.1 item 5 + ADR 0016 §2
 // stamping: Unverified iff a non-empty user_prompt is present on
 // request_network_access, Missing otherwise. An explicitly empty user_prompt
 // carries no evidence and MUST stamp Missing (never an ambiguous state).
@@ -265,7 +265,7 @@ func TestHandleAttestStampsTrustLevel(t *testing.T) {
 	}
 }
 
-// TestResolveMCPCallCopiesPromptTrust covers the ADR 0014 §2 copying rule:
+// TestResolveMCPCallCopiesPromptTrust covers the ADR 0016 §2 copying rule:
 // ResolveMCPCall transfers the stamped trust (and only the exact attested
 // prompt bytes) onto the resolved VerifiedCaller. Missing trust resolves with
 // an EMPTY evidence string — no prompt text is ever synthesized.
@@ -313,7 +313,7 @@ func TestResolveMCPCallCopiesPromptTrust(t *testing.T) {
 
 // TestFabricatedPromptIsNeverAuthenticatedEvidence is the ARCHITECTURAL
 // CONTRACT TEST for PLAN 3.1 item 9 (the impossibility boundary, PLAN §2.4,
-// ADR 0014 §§1-2):
+// ADR 0016 §§1-2):
 //
 // A user_prompt fabricated by the agent and submitted with the ORDINARY agent
 // Pod credential is accepted only as UNVERIFIED captured evidence — never as
