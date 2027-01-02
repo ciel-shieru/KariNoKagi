@@ -82,7 +82,7 @@ import (
 
 const (
 	trustRoutingPromptMarker = "SYNTHETIC_TRUST_ROUTING_PROMPT_MARKER_52"
-	trustRoutingItemID       = "cidr:1.1.1.1/32|443|TCP" // expected item for the fixed fixture NAR
+	trustRoutingItemID       = "item-1" // expected short item ID for the fixed fixture NAR
 	trustRoutingOccupantUID  = types.UID("00000000-0000-4000-8000-0000000000ff")
 )
 
@@ -150,17 +150,28 @@ func callTrustRoutingTool(t *testing.T, session *mcp.ClientSession, ctx context.
 }
 
 func trustRoutingDecision(action llm.Action, supports ...string) llm.Decision {
+	code := llm.ReasonCodeTaskCorroborated
+	policyRisk := llm.PolicyRiskSafe
+	switch action {
+	case llm.ActionDeny:
+		code = llm.ReasonCodePolicyViolation
+		policyRisk = llm.PolicyRiskProhibited
+	case llm.ActionAskHuman:
+		code = llm.ReasonCodeAmbiguousTaskOrEvidence
+		policyRisk = llm.PolicyRiskUncertain
+	}
 	items := make([]llm.ItemAssessment, 0, len(supports))
 	for _, support := range supports {
 		items = append(items, llm.ItemAssessment{
-			ItemID:   trustRoutingItemID,
-			Support:  support,
-			Purpose:  "synthetic purpose",
-			Evidence: "",
-			Risk:     "synthetic risk",
+			ItemID:      trustRoutingItemID,
+			TaskSupport: support,
+			PolicyRisk:  policyRisk,
+			Purpose:     "synthetic purpose",
+			Evidence:    "",
+			Risk:        "synthetic risk",
 		})
 	}
-	return llm.Decision{Action: action, Justification: "synthetic routing decision", Items: items}
+	return llm.Decision{Action: action, ReasonCode: code, Justification: "synthetic routing decision", Items: items}
 }
 
 // drainPendingAfter waits briefly for any late PendingReview transitions.
@@ -209,7 +220,7 @@ func TestHumanEscalationGuardDeniesBeforeNARCreation(t *testing.T) {
 	promptStore := attest.NewPromptStore()
 	srv := newTrustRoutingServer(t, cfg,
 		trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker),
-		llm.Decision{Action: llm.ActionAskHuman, Justification: "Ambiguous; needs human."},
+		trustRoutingDecision(llm.ActionAskHuman, llm.TaskSupportUncertain),
 		false, k8sClient, promptStore)
 
 	session, cleanup := connectTestMCPClient(t, srv)
@@ -254,7 +265,7 @@ func TestAskHumanWithEscalationCreatesPendingReviewAndStoresPrompt(t *testing.T)
 	promptStore := attest.NewPromptStore()
 	srv := newTrustRoutingServer(t, cfg,
 		trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker),
-		llm.Decision{Action: llm.ActionAskHuman, Justification: "Ambiguous; needs human."},
+		trustRoutingDecision(llm.ActionAskHuman, llm.TaskSupportUncertain),
 		true, k8sClient, promptStore)
 
 	session, cleanup := connectTestMCPClient(t, srv)
@@ -745,7 +756,7 @@ func TestPromptStorePutFailureNoPendingReview(t *testing.T) {
 
 	srv := newTrustRoutingServer(t, cfg,
 		trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker),
-		llm.Decision{Action: llm.ActionAskHuman, Justification: "Ambiguous; needs human."},
+		trustRoutingDecision(llm.ActionAskHuman, llm.TaskSupportUncertain),
 		true, k8sClient, promptStore)
 
 	session, cleanup := connectTestMCPClient(t, srv)
@@ -777,6 +788,48 @@ func TestPromptStorePutFailureNoPendingReview(t *testing.T) {
 	// The occupant's live evidence was NOT evicted (purge-then-fail contract).
 	if got, ok := promptStore.Get(trustRoutingOccupantUID); !ok || got != "SYNTHETIC_OCCUPANT_PROMPT" {
 		t.Errorf("occupant prompt evicted or lost on capacity: Get=(%q,%v)", got, ok)
+	}
+	assertNoApprovedNARs(t, k8sClient)
+}
+
+// TestADR0017_MCPServerRejectsNilItemsBypass pins C1 defense-in-depth at the
+// mcpserver boundary: any non-fallback decision with Items == nil is denied
+// statically with ReasonCodeInvalidDecision, never allowed, and never echoes
+// model Justification.
+func TestADR0017_MCPServerRejectsNilItemsBypass(t *testing.T) {
+	t.Parallel()
+
+	cfg := trustRoutingLLMConfig(t, nil)
+	k8sClient, pendingCh := newPendingReviewSpyClient(t)
+	promptStore := attest.NewPromptStore()
+	srv := newTrustRoutingServer(t, cfg,
+		trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker),
+		llm.Decision{Action: llm.ActionAllow, ReasonCode: llm.ReasonCodeTaskCorroborated, Justification: "LEAKY_MODEL_PROSE", Items: nil},
+		true, k8sClient, promptStore)
+
+	session, cleanup := connectTestMCPClient(t, srv)
+	defer cleanup()
+
+	res, err := callTrustRoutingTool(t, session, t.Context())
+	if err != nil {
+		t.Fatalf("CallTool: %v", err)
+	}
+	text := extractTextResult(t, res)
+	var out RequestNetworkAccessResult
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out.Action != "deny" {
+		t.Fatalf("SECURITY VIOLATION: nil items bypassed allow gate: %+v", out)
+	}
+	if want := llm.StaticReasonForCode(llm.ReasonCodeInvalidDecision); out.Justification != want {
+		t.Errorf("justification = %q, want static %q", out.Justification, want)
+	}
+	if strings.Contains(text, "LEAKY_MODEL_PROSE") {
+		t.Errorf("SECURITY VIOLATION: model prose leaked into tool result: %s", text)
+	}
+	if uids := drainPendingAfter(pendingCh, 100*time.Millisecond); len(uids) != 0 {
+		t.Errorf("unexpected PendingReview: %v", uids)
 	}
 	assertNoApprovedNARs(t, k8sClient)
 }

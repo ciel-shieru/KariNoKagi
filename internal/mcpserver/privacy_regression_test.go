@@ -58,7 +58,7 @@ const (
 	privacyPurposeMarker  = "SYNTHETIC_PRIVACY_PURPOSE_MARKER_56"
 	privacyRiskMarker     = "SYNTHETIC_PRIVACY_RISK_MARKER_78"
 	privacyJustifMarker   = "SYNTHETIC_PRIVACY_JUSTIFICATION_MARKER_90"
-	privacyItemID         = "cidr:1.1.1.1/32|443|TCP"
+	privacyItemID         = "item-1"
 )
 
 // privacyDeliveredPrompt is the captured-prompt evidence delivered to the
@@ -68,9 +68,9 @@ func privacyDeliveredPrompt() string {
 	return privacyPromptMarker + ". Task: fetch the build dataset; " + privacyEvidenceMarker + " is required for the artifact fetch."
 }
 
-// privacyItemDecision builds an item-mode LLM decision JSON string.
-func privacyItemDecision(action, support, evidence string) string {
-	return `{"action":"` + action + `","justification":"` + privacyJustifMarker + ` synthetic justification","items":[{"item_id":"` + privacyItemID + `","support":"` + support + `","purpose":"` + privacyPurposeMarker + `","evidence":"` + evidence + `","risk":"` + privacyRiskMarker + `"}]}`
+// privacyItemDecision builds an ADR 0017 4-key LLM decision JSON string.
+func privacyItemDecision(action, reasonCode, taskSupport, policyRisk, evidence string) string {
+	return `{"action":"` + action + `","reason_code":"` + reasonCode + `","justification":"` + privacyJustifMarker + ` synthetic justification","items":[{"item_id":"` + privacyItemID + `","task_support":"` + taskSupport + `","policy_risk":"` + policyRisk + `","purpose":"` + privacyPurposeMarker + `","evidence":"` + evidence + `","risk":"` + privacyRiskMarker + `"}]}`
 }
 
 // privacyLLMServer serves a fixed chat-completions decision envelope.
@@ -181,7 +181,7 @@ func privacyCallTool(t *testing.T, st *privacyStack, ctx context.Context) (*mcp.
 // justificationInNARStatus) and in the tool result (when
 // justificationInResult). Logs must stay clean of ALL markers, including the
 // justification: model output is never logged on success paths.
-func auditPrivacySinks(t *testing.T, st *privacyStack, toolResult string, justificationInNARStatus, justificationInResult bool) {
+func auditPrivacySinks(t *testing.T, st *privacyStack, toolResult string) {
 	t.Helper()
 
 	// 1. Structured slog output: clean of every marker.
@@ -193,6 +193,8 @@ func auditPrivacySinks(t *testing.T, st *privacyStack, toolResult string, justif
 	}
 
 	// 2. NetworkAccessRequest CRs: full JSON + explicit field scan.
+	// ADR 0017: raw model Justification (privacyJustifMarker) must NEVER appear
+	// anywhere on the CR — not even in DecisionReason or LLMEscalationReason.
 	var nars v1alpha1.NetworkAccessRequestList
 	if err := st.k8sClient.List(context.Background(), &nars); err != nil {
 		t.Fatalf("list NARs for privacy audit: %v", err)
@@ -201,38 +203,22 @@ func auditPrivacySinks(t *testing.T, st *privacyStack, toolResult string, justif
 	if err != nil {
 		t.Fatalf("marshal NARs for privacy audit: %v", err)
 	}
-	for _, marker := range []string{privacyPromptMarker, privacyEvidenceMarker, privacyPurposeMarker, privacyRiskMarker} {
+	for _, marker := range []string{privacyPromptMarker, privacyEvidenceMarker, privacyPurposeMarker, privacyRiskMarker, privacyJustifMarker} {
 		if strings.Contains(string(narJSON), marker) {
 			t.Errorf("SECURITY VIOLATION: marker %q leaked into NetworkAccessRequest CR JSON", marker)
 		}
 	}
 	for i := range nars.Items {
 		nar := &nars.Items[i]
-		// Labels and annotations must never carry review artifacts.
 		for key, val := range nar.Labels {
-			if strings.Contains(key+val, privacyPromptMarker) || strings.Contains(key+val, privacyEvidenceMarker) || strings.Contains(key+val, privacyPurposeMarker) || strings.Contains(key+val, privacyRiskMarker) {
+			if strings.Contains(key+val, privacyPromptMarker) || strings.Contains(key+val, privacyEvidenceMarker) || strings.Contains(key+val, privacyPurposeMarker) || strings.Contains(key+val, privacyRiskMarker) || strings.Contains(key+val, privacyJustifMarker) {
 				t.Errorf("SECURITY VIOLATION: review artifact leaked into NAR label %q", key)
 			}
 		}
 		for key, val := range nar.Annotations {
-			if strings.Contains(key+val, privacyPromptMarker) || strings.Contains(key+val, privacyEvidenceMarker) || strings.Contains(key+val, privacyPurposeMarker) || strings.Contains(key+val, privacyRiskMarker) {
+			if strings.Contains(key+val, privacyPromptMarker) || strings.Contains(key+val, privacyEvidenceMarker) || strings.Contains(key+val, privacyPurposeMarker) || strings.Contains(key+val, privacyRiskMarker) || strings.Contains(key+val, privacyJustifMarker) {
 				t.Errorf("SECURITY VIOLATION: review artifact leaked into NAR annotation %q", key)
 			}
-		}
-		// The justification marker may appear ONLY in DecisionReason or
-		// LLMEscalationReason; everything else on the CR must stay clean.
-		copyNAR := nar.DeepCopy()
-		copyNAR.Status.DecisionReason = ""
-		copyNAR.Status.LLMEscalationReason = ""
-		restJSON, err := json.Marshal(copyNAR)
-		if err != nil {
-			t.Fatalf("marshal NAR copy for privacy audit: %v", err)
-		}
-		if strings.Contains(string(restJSON), privacyJustifMarker) {
-			t.Errorf("SECURITY VIOLATION: justification marker leaked outside DecisionReason/LLMEscalationReason (NAR %s)", nar.Name)
-		}
-		if !justificationInNARStatus && (strings.Contains(nar.Status.DecisionReason, privacyJustifMarker) || strings.Contains(nar.Status.LLMEscalationReason, privacyJustifMarker)) {
-			t.Errorf("SECURITY VIOLATION: unexpected justification marker in NAR %s status", nar.Name)
 		}
 	}
 
@@ -259,28 +245,22 @@ func auditPrivacySinks(t *testing.T, st *privacyStack, toolResult string, justif
 		t.Errorf("SECURITY VIOLATION: Event %s/%s created by the review path", events.Items[i].Namespace, events.Items[i].Name)
 	}
 
-	// 4. MCP tool result text.
-	for _, marker := range []string{privacyPromptMarker, privacyEvidenceMarker, privacyPurposeMarker, privacyRiskMarker} {
+	// 4. MCP tool result text: clean of EVERY marker including model justification.
+	for _, marker := range []string{privacyPromptMarker, privacyEvidenceMarker, privacyPurposeMarker, privacyRiskMarker, privacyJustifMarker} {
 		if strings.Contains(toolResult, marker) {
 			t.Errorf("SECURITY VIOLATION: marker %q leaked into MCP tool result: %s", marker, toolResult)
 		}
 	}
-	if !justificationInResult && strings.Contains(toolResult, privacyJustifMarker) {
-		t.Errorf("SECURITY VIOLATION: unexpected justification marker in MCP tool result: %s", toolResult)
-	}
 }
 
 // TestPrivacyRegression_AllowPathNeverPersistsPromptOrItemArtifacts covers
-// the automatic-allow outcome: the prompt and item purpose/risk/evidence
-// excerpts stay out of logs, CRs, Events, Secrets, ConfigMaps, and tool
-// results; only the designed justification channel (Status.DecisionReason +
-// allow tool result) carries the model's explanation.
+// the automatic-allow outcome: no prompt, item artifact, or model-authored
+// justification reaches any sink; only StaticReasonForCode is persisted/emitted.
 func TestPrivacyRegression_AllowPathNeverPersistsPromptOrItemArtifacts(t *testing.T) {
 	t.Parallel()
 
-	st := newPrivacyStack(t, privacyItemDecision("allow", "necessary_inference", privacyEvidenceMarker), true, nil)
+	st := newPrivacyStack(t, privacyItemDecision("allow", "task_corroborated", "necessary_inference", "safe", privacyEvidenceMarker), true, nil)
 
-	// Reconcile-style PolicyApplied flip so the allow path completes.
 	doneReconcile := make(chan struct{})
 	go func() {
 		defer close(doneReconcile)
@@ -316,19 +296,16 @@ func TestPrivacyRegression_AllowPathNeverPersistsPromptOrItemArtifacts(t *testin
 	if out.Action != "allow" {
 		t.Fatalf("action = %q, want allow", out.Action)
 	}
-	if out.Justification == "" || !strings.Contains(out.Justification, privacyJustifMarker) {
-		t.Errorf("allow tool result should carry the reviewer justification channel, got %q", out.Justification)
+	if want := llm.StaticReasonForCode(llm.ReasonCodeTaskCorroborated); out.Justification != want {
+		t.Errorf("allow tool result justification = %q, want static %q", out.Justification, want)
 	}
-	auditPrivacySinks(t, st, text, true, true)
+	auditPrivacySinks(t, st, text)
 }
 
-// TestPrivacyRegression_DenyPathNeverPersistsPromptOrItemArtifacts covers the
-// item-unsupported deny: the aggregated static deny reason replaces any model
-// justification, so NO marker may appear anywhere (CR included).
 func TestPrivacyRegression_DenyPathNeverPersistsPromptOrItemArtifacts(t *testing.T) {
 	t.Parallel()
 
-	st := newPrivacyStack(t, privacyItemDecision("allow", "unsupported", privacyEvidenceMarker), true, nil)
+	st := newPrivacyStack(t, privacyItemDecision("allow", "task_corroborated", "unsupported", "safe", privacyEvidenceMarker), true, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -344,9 +321,11 @@ func TestPrivacyRegression_DenyPathNeverPersistsPromptOrItemArtifacts(t *testing
 	if out.Action != "deny" {
 		t.Fatalf("action = %q, want deny (unsupported item dominates)", out.Action)
 	}
-	auditPrivacySinks(t, st, text, false, false)
+	if want := llm.StaticReasonForCode(llm.ReasonCodeUnsupportedDestination); out.Justification != want {
+		t.Errorf("deny tool result justification = %q, want static %q", out.Justification, want)
+	}
+	auditPrivacySinks(t, st, text)
 
-	// The denied CR exists with the static aggregation reason only.
 	var nars v1alpha1.NetworkAccessRequestList
 	if err := st.k8sClient.List(context.Background(), &nars); err != nil {
 		t.Fatalf("list NARs: %v", err)
@@ -356,25 +335,14 @@ func TestPrivacyRegression_DenyPathNeverPersistsPromptOrItemArtifacts(t *testing
 	}
 }
 
-// TestPrivacyRegression_AskHumanEscalationKeepsPromptRAMOnly covers the
-// PendingReview path: the captured prompt is stored ONLY in the RAM
-// PromptStore keyed by nar.UID (evidence retention), the item
-// purpose/risk/evidence excerpts appear nowhere, and the escalation reason
-// (designed model-output channel) is the only marker on the CR.
 func TestPrivacyRegression_AskHumanEscalationKeepsPromptRAMOnly(t *testing.T) {
 	t.Parallel()
 
-	st := newPrivacyStack(t, privacyItemDecision("ask-human", "necessary_inference", privacyEvidenceMarker), true, nil)
+	st := newPrivacyStack(t, privacyItemDecision("ask-human", "ambiguous_task_or_evidence", "necessary_inference", "safe", privacyEvidenceMarker), true, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 
-	// Observer goroutine (deterministic signal pattern, mirrors the
-	// trust-routing suite): it observes the PendingReview transition, reads
-	// the RAM evidence IMMEDIATELY (Put precedes the transition, so the
-	// evidence is present), then cancels the wait so the server-side cleanup
-	// cannot wipe the evidence before the read. A post-call read would race
-	// cleanupPromptOnce and is deliberately avoided.
 	type privacyEvidenceRead struct {
 		uid    types.UID
 		prompt string
@@ -408,8 +376,6 @@ func TestPrivacyRegression_AskHumanEscalationKeepsPromptRAMOnly(t *testing.T) {
 			t.Error("PendingReview observed without a UID")
 			break
 		}
-		// The prompt evidence is retained in RAM under the NAR UID (the only
-		// allowed sink).
 		if !read.ok || read.prompt != privacyDeliveredPrompt() {
 			t.Errorf("prompt evidence not retained in RAM PromptStore: got=(%q,ok=%v)", read.prompt, read.ok)
 		}
@@ -421,10 +387,8 @@ func TestPrivacyRegression_AskHumanEscalationKeepsPromptRAMOnly(t *testing.T) {
 	if res != nil {
 		text = extractTextResult(t, res)
 	}
-	auditPrivacySinks(t, st, text, true, false)
+	auditPrivacySinks(t, st, text)
 
-	// The escalation reason channel must carry the model justification, and
-	// the CR must stay PendingReview (no evidence-less transition happened).
 	var nars v1alpha1.NetworkAccessRequestList
 	if err := st.k8sClient.List(context.Background(), &nars); err != nil {
 		t.Fatalf("list NARs: %v", err)
@@ -432,18 +396,15 @@ func TestPrivacyRegression_AskHumanEscalationKeepsPromptRAMOnly(t *testing.T) {
 	if len(nars.Items) != 1 || nars.Items[0].Status.Phase != v1alpha1.PhasePendingReview {
 		t.Fatalf("expected exactly one PendingReview NAR, got %d", len(nars.Items))
 	}
-	if !strings.Contains(nars.Items[0].Status.LLMEscalationReason, privacyJustifMarker) {
-		t.Errorf("expected escalation reason channel to carry the reviewer justification, got %q", nars.Items[0].Status.LLMEscalationReason)
+	if want := llm.StaticReasonForCode(llm.ReasonCodeAmbiguousTaskOrEvidence); nars.Items[0].Status.LLMEscalationReason != want {
+		t.Errorf("LLMEscalationReason = %q, want static %q", nars.Items[0].Status.LLMEscalationReason, want)
 	}
 }
 
-// TestPrivacyRegression_EscalationUnavailableDeniesStaticallyAndCleanly
-// covers the runHumanReview guard: no NAR, no PendingReview, static deny
-// result, and no marker anywhere.
 func TestPrivacyRegression_EscalationUnavailableDeniesStaticallyAndCleanly(t *testing.T) {
 	t.Parallel()
 
-	st := newPrivacyStack(t, privacyItemDecision("ask-human", "necessary_inference", privacyEvidenceMarker), false, nil)
+	st := newPrivacyStack(t, privacyItemDecision("ask-human", "ambiguous_task_or_evidence", "necessary_inference", "safe", privacyEvidenceMarker), false, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -456,7 +417,7 @@ func TestPrivacyRegression_EscalationUnavailableDeniesStaticallyAndCleanly(t *te
 	if err := json.Unmarshal([]byte(text), &out); err == nil && out.Action != "deny" {
 		t.Errorf("action = %q, want static deny", out.Action)
 	}
-	auditPrivacySinks(t, st, text, false, false)
+	auditPrivacySinks(t, st, text)
 
 	var nars v1alpha1.NetworkAccessRequestList
 	if err := st.k8sClient.List(context.Background(), &nars); err != nil {
@@ -467,9 +428,6 @@ func TestPrivacyRegression_EscalationUnavailableDeniesStaticallyAndCleanly(t *te
 	}
 }
 
-// TestPrivacyRegression_PromptStoreCapacityDeniesStaticallyAndCleanly covers
-// the capacity failure path: static deny, untransitioned NAR removed, live
-// occupant evidence preserved, and no marker in any sink.
 func TestPrivacyRegression_PromptStoreCapacityDeniesStaticallyAndCleanly(t *testing.T) {
 	t.Parallel()
 
@@ -478,7 +436,7 @@ func TestPrivacyRegression_PromptStoreCapacityDeniesStaticallyAndCleanly(t *test
 		t.Fatalf("occupant Put: %v", err)
 	}
 
-	st := newPrivacyStack(t, privacyItemDecision("ask-human", "necessary_inference", privacyEvidenceMarker), true, promptStore)
+	st := newPrivacyStack(t, privacyItemDecision("ask-human", "ambiguous_task_or_evidence", "necessary_inference", "safe", privacyEvidenceMarker), true, promptStore)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -491,7 +449,7 @@ func TestPrivacyRegression_PromptStoreCapacityDeniesStaticallyAndCleanly(t *test
 	if err := json.Unmarshal([]byte(text), &out); err == nil && out.Action != "deny" {
 		t.Errorf("action = %q, want static fail-closed deny", out.Action)
 	}
-	auditPrivacySinks(t, st, text, false, false)
+	auditPrivacySinks(t, st, text)
 
 	var nars v1alpha1.NetworkAccessRequestList
 	if err := st.k8sClient.List(context.Background(), &nars); err != nil {

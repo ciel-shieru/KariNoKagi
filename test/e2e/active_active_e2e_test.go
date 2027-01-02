@@ -424,12 +424,18 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 		if allowRes.Action != "allow" {
 			t.Fatalf("expected LLM allow, got %+v", allowRes)
 		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodeTaskCorroborated); allowRes.Justification != want {
+			t.Errorf("allow justification = %q, want static %q", allowRes.Justification, want)
+		}
 		pathSeen, promptSeen := mockLLM.LastRequest()
 		if pathSeen != "/v1/chat/completions" {
 			t.Errorf("expected /v1/chat/completions call, got %q", pathSeen)
 		}
 		if !strings.Contains(promptSeen, "<captured_user_prompt>") || !strings.Contains(promptSeen, userPrompt) {
 			t.Errorf("expected LLM input to carry delimiter-isolated <captured_user_prompt>")
+		}
+		if strings.Contains(promptSeen, "Query PyPI metadata for requested dependency") || strings.Contains(promptSeen, "untrusted_agent_justification") {
+			t.Errorf("SECURITY VIOLATION: LLM input must quarantine Spec.Justification (ADR 0017)")
 		}
 
 		var nar v1alpha1.NetworkAccessRequest
@@ -460,6 +466,9 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 		))
 		if denyRes.Action != "deny" {
 			t.Fatalf("expected LLM deny, got %+v", denyRes)
+		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodePolicyViolation); denyRes.Justification != want {
+			t.Errorf("deny justification = %q, want static %q", denyRes.Justification, want)
 		}
 
 		listDeniedArgs := map[string]any{"limit": 10}
@@ -602,6 +611,15 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 		if strings.Contains(string(postedJSON), userPrompt) {
 			t.Fatal("SECURITY VIOLATION: Discord alert payload leaked user_prompt")
 		}
+		if !strings.Contains(string(postedJSON), "Need external mirror endpoint") {
+			t.Errorf("expected Discord alert to still display Spec.Justification for human operator review: %s", string(postedJSON))
+		}
+		if strings.Contains(string(postedJSON), "Ambiguous third-party destination; requires operator sign-off.") {
+			t.Errorf("SECURITY VIOLATION: Discord alert echoed raw model justification instead of static reason_code text")
+		}
+		if want := llm.StaticReasonForCode(llm.ReasonCodeAmbiguousTaskOrEvidence); !strings.Contains(string(postedJSON), want) {
+			t.Errorf("expected Discord alert to carry static escalation reason %q, got %s", want, string(postedJSON))
+		}
 
 		// Find the PendingReview NAR UID from the cluster store.
 		var pendingNAR v1alpha1.NetworkAccessRequest
@@ -618,6 +636,9 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 			}
 			return false
 		})
+		if want := llm.StaticReasonForCode(llm.ReasonCodeAmbiguousTaskOrEvidence); pendingNAR.Status.LLMEscalationReason != want {
+			t.Errorf("pendingNAR.Status.LLMEscalationReason = %q, want static %q", pendingNAR.Status.LLMEscalationReason, want)
+		}
 
 		// 2a. Unauthorized Discord user clicks Approve -> rejected with ephemeral error.
 		mockDiscord.SendInteraction(2, map[string]any{

@@ -77,13 +77,6 @@ const (
 	// when escalation cannot reach a human or there is no prompt evidence to
 	// retain — no evidence-less PendingReview).
 	missingPromptProvenanceEscalationReason = "missing prompt provenance: automatic allow not permitted"
-	// llmItemsCapExceededDenyMessage is the static deny reason when the
-	// validated request expands to more permission items than the reviewer can
-	// assess (ADR 0016 §6: deterministic fail-closed deny — never truncation,
-	// never ask-human: escalation-DoS avoidance). Static and non-sensitive:
-	// it never reflects prompts, item evidence, or untrusted input
-	// (AGENTS.md rules 1-2).
-	llmItemsCapExceededDenyMessage = "request denied: the validated request expands to more permission items than the reviewer can assess"
 )
 
 type httpRequestContextKey struct{}
@@ -471,22 +464,22 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 	// 5. Execute configured review mode.
 	switch s.cfg.ReviewMode {
 	case config.ReviewModeLLM:
-		// Stage P10b item-level completeness (WP4; ADR 0016 §6; PLAN.md §§3.5,
-		// 5.4): the server — never the model — derives the expected permission
-		// item set from the VALIDATED NAR and enforces the assessment cap
-		// BEFORE the reviewer call. An over-cap cross-product is a
-		// deterministic static deny: never truncation (which could approve a
-		// subset) and never ask-human (large cross-products must not become an
-		// escalation-DoS vector). The reviewer boundary re-checks the cap
-		// before its HTTP call, and AggregateDecision enforces it again for
-		// item-mode decisions — defense in depth for any LLMReviewer
-		// implementation behind the interface.
-		if len(llm.BuildExpectedItems(nar)) > llm.MaxAssessedItems {
+		// Derive the expected permission item set ONCE from the validated NAR
+		// and enforce empty/over-cap fail-closed checks BEFORE calling the LLM.
+		expected := llm.BuildExpectedItems(nar)
+		if len(expected) == 0 {
+			s.logger.Warn("denying request: validated request produced zero expected permission items",
+				slog.String("namespace", nar.Namespace),
+				slog.String("request_name", nar.Name),
+			)
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeItemSetMismatch)), nil
+		}
+		if len(expected) > llm.MaxAssessedItems {
 			s.logger.Warn("denying request: expected permission items exceed the reviewer assessment cap",
 				slog.String("namespace", nar.Namespace),
 				slog.String("request_name", nar.Name),
 			)
-			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llmItemsCapExceededDenyMessage), nil
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeItemsCapExceeded)), nil
 		}
 
 		decision := s.llmReviewer.Review(ctx, llm.ReviewInput{
@@ -494,62 +487,45 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 			UserPrompt:  caller.UserPrompt,
 			PromptTrust: caller.PromptTrust,
 		})
-		// Stage P10b item-level aggregation + prompt-trust routing at the
-		// server decision point (WP4/WP1 server side; ADR 0016 §3/§6; PLAN.md
-		// §§3.5, 5.4). A decision that engaged the item contract (non-nil
-		// Items, including an empty slice) is aggregated deterministically
-		// against the server-derived expected item set: exact item-set match
-		// (missing, duplicate, extra, or mutated IDs => deny), any unsupported
-		// item => deny, any uncertain item => ask-human, deny dominates, allow
-		// only when the global action allows AND trust permits it (Missing
-		// NEVER allows — a would-be allow converts to ask-human here; the
-		// escalation layer then denies statically because Missing provenance
-		// carries no prompt evidence to retain; Unverified allows only when
-		// EVERY expected item is necessary_inference — explicit prompt-citation
-		// support is coerced to uncertain). The aggregated outcome is mapped
-		// server-side: ask-human -> the guarded runHumanReview path (escalation
-		// availability + prompt-evidence guards deny statically before any NAR
-		// creation), deny -> the terminal deny path, allow ->
-		// routePromptTrustAllow + handleLLMAllow (exact validated NAR, TTL
-		// clamp, PolicyApplied). Trust normalization matches the Review
-		// boundary exactly (llm.EffectivePromptTrust), so the production
-		// reviewer's own aggregation — same expected set, same normalization —
-		// is idempotent under this re-aggregation and can never change its
-		// outcome.
-		//
-		// A decision WITHOUT an items array keeps the reviewer boundary's
-		// documented strict global-decision semantics: the wire schema requires
-		// the items array and the legacy two-key shape is accepted only so
-		// un-upgraded endpoints keep working (reviewer fallback decisions never
-		// carry items). The allow branch still passes routePromptTrustAllow
-		// (Missing provenance never allows), and the escalation guards still
-		// apply, so no item-less path can bypass the trust rules that apply to
-		// it. One unsupported destination therefore denies the whole request:
-		// aggregation resolves every item before any outcome is applied, so no
-		// atomic partial-allow path exists.
-		if decision.Items != nil {
-			decision = llm.AggregateDecision(
-				llm.BuildExpectedItems(nar),
-				decision,
-				llm.EffectivePromptTrust(caller.PromptTrust, caller.UserPrompt),
-			)
+
+		// Fail-closed error fallback never allows and always persists a static
+		// server-mapped reason code (ADR 0017).
+		if decision.Fallback {
+			if decision.Action == llm.ActionAskHuman {
+				return s.runHumanReview(ctx, req, nar, caller.UserPrompt, llm.StaticReasonForCode(llm.ReasonCodeReviewerErrorEscalated)), nil
+			}
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeReviewerError)), nil
 		}
+
+		// Defense in depth: reject any non-fallback decision missing items
+		// (eliminates the legacy items == nil bypass; ADR 0017).
+		if decision.Items == nil {
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeInvalidDecision)), nil
+		}
+
+		// Always aggregate deterministically against the server-derived expected
+		// item set and normalized prompt provenance trust.
+		decision = llm.AggregateDecision(
+			expected,
+			decision,
+			llm.EffectivePromptTrust(caller.PromptTrust, caller.UserPrompt),
+		)
+
+		// Persist and emit ONLY static server-mapped strings derived from the
+		// closed ReasonCode enum — never model-authored decision.Justification.
+		staticReason := llm.StaticReasonForCode(decision.ReasonCode)
 		switch decision.Action {
 		case llm.ActionAllow:
-			// Global prompt-provenance trust routing (ADR 0016 §3; PLAN.md §5.1
-			// WP1): for item-less (legacy) decisions only Missing provenance can
-			// veto an allow at this level; item-mode decisions have already had
-			// the full trust rules applied by the aggregation above.
 			if converted := s.routePromptTrustAllow(ctx, req, nar, caller); converted != nil {
 				return converted, nil
 			}
-			return s.handleLLMAllow(ctx, nar, decision.Justification), nil
+			return s.handleLLMAllow(ctx, nar, staticReason), nil
 		case llm.ActionDeny:
-			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, decision.Justification), nil
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, staticReason), nil
 		case llm.ActionAskHuman:
-			return s.runHumanReview(ctx, req, nar, caller.UserPrompt, decision.Justification), nil
+			return s.runHumanReview(ctx, req, nar, caller.UserPrompt, staticReason), nil
 		default:
-			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, "request denied: unrecognized reviewer decision"), nil
+			return s.recordAndReturnDeny(ctx, nar, reviewerLLM, llm.StaticReasonForCode(llm.ReasonCodeInvalidDecision)), nil
 		}
 
 	case config.ReviewModeAlert:
@@ -571,13 +547,12 @@ func (s *Server) handleRequestNetworkAccess(ctx context.Context, req *mcp.CallTo
 //     because Missing provenance carries no prompt evidence to retain — a
 //     Missing-trust request can never become an Approved NAR nor an
 //     evidence-less PendingReview.
-//   - Unverified provenance keeps automatic-allow semantics for item-less
-//     (legacy) decisions at this level; the required item-level coercion
-//     (allow only if every expected item is necessary_inference; explicit
-//     prompt-citation support coerced to uncertain) is applied by the
-//     Stage P10b item-mode aggregation upstream of this routing point
-//     (llm.AggregateDecision), so an item-mode allow reaching here already
-//     satisfied the Unverified support rules.
+//   - Unverified provenance is permitted to allow only after all non-fallback
+//     decisions pass mandatory per-item parsing and llm.AggregateDecision
+//     upstream (which coerces explicit prompt-citation support to uncertain
+//     and requires every expected item to be necessary_inference and safe),
+//     so routePromptTrustAllow acts as the defense-in-depth Missing-provenance
+//     veto.
 //   - Verified provenance is reserved for a future trusted-witness
 //     architecture; no current-topology path produces it (attestation records
 //     claiming it fail closed at resolution, see internal/identity).

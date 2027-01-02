@@ -606,7 +606,15 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 		llmStub := &stubLLMReviewer{
 			decision: llm.Decision{
 				Action:        llm.ActionAllow,
+				ReasonCode:    llm.ReasonCodeTaskCorroborated,
 				Justification: "Matches user request to query 1.1.1.1:443.",
+				Items: []llm.ItemAssessment{{
+					ItemID:      "item-1",
+					TaskSupport: llm.TaskSupportNecessaryInference,
+					PolicyRisk:  llm.PolicyRiskSafe,
+					Purpose:     "query DNS over HTTPS",
+					Risk:        "low",
+				}},
 			},
 		}
 		resolver := &stubResolver{
@@ -729,7 +737,15 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 			Validator: newTestValidator(t, cfg, k8sClient),
 			LLMReviewer: &stubLLMReviewer{decision: llm.Decision{
 				Action:        llm.ActionDeny,
+				ReasonCode:    llm.ReasonCodeExfiltrationOrSecretRisk,
 				Justification: "Exfiltration destination not corroborated by user prompt.",
+				Items: []llm.ItemAssessment{{
+					ItemID:      "item-1",
+					TaskSupport: llm.TaskSupportUnsupported,
+					PolicyRisk:  llm.PolicyRiskProhibited,
+					Purpose:     "upload archive",
+					Risk:        "exfiltration",
+				}},
 			}},
 			PromptStore: attest.NewPromptStore(),
 			Revoker:     &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
@@ -756,7 +772,7 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 		if err := json.Unmarshal([]byte(extractTextResult(t, res)), &out); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
-		if out.Action != "deny" || out.Justification != "Exfiltration destination not corroborated by user prompt." {
+		if out.Action != "deny" || out.Justification != llm.StaticReasonForCode(llm.ReasonCodeExfiltrationOrSecretRisk) {
 			t.Fatalf("unexpected deny output: %+v", out)
 		}
 		var nar v1alpha1.NetworkAccessRequest
@@ -821,7 +837,15 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 			Validator: newTestValidator(t, cfg, k8sClient),
 			LLMReviewer: &stubLLMReviewer{decision: llm.Decision{
 				Action:        llm.ActionAskHuman,
+				ReasonCode:    llm.ReasonCodeAmbiguousTaskOrEvidence,
 				Justification: "Ambiguous egress target; needs human confirmation.",
+				Items: []llm.ItemAssessment{{
+					ItemID:      "item-1",
+					TaskSupport: llm.TaskSupportUncertain,
+					PolicyRisk:  llm.PolicyRiskUncertain,
+					Purpose:     "external API",
+					Risk:        "ambiguous",
+				}},
 			}},
 			PromptStore:      promptStore,
 			PromptCleaner:    cleaner,
@@ -910,8 +934,8 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 		if !promptPresentAtPendingReview.Load() {
 			t.Error("user_prompt was NOT staged in PromptStore BEFORE PhasePendingReview status update")
 		}
-		if gotEsc, _ := capturedEscalation.Load().(string); gotEsc != "Ambiguous egress target; needs human confirmation." {
-			t.Errorf("LLMEscalationReason = %q, want LLM ask-human justification", gotEsc)
+		if gotEsc, _ := capturedEscalation.Load().(string); gotEsc != llm.StaticReasonForCode(llm.ReasonCodeAmbiguousTaskOrEvidence) {
+			t.Errorf("LLMEscalationReason = %q, want static %q", gotEsc, llm.StaticReasonForCode(llm.ReasonCodeAmbiguousTaskOrEvidence))
 		}
 		uid, _ := capturedUID.Load().(types.UID)
 		if _, stillPresent := promptStore.Get(uid); stillPresent {
@@ -1444,7 +1468,7 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 				PromptTrust: identity.PromptTrustUnverified,
 			}},
 			Validator:          newTestValidator(t, cfg, k8sClient),
-			LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "allowed"}},
+			LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, ReasonCode: llm.ReasonCodeTaskCorroborated, Justification: "allowed", Items: []llm.ItemAssessment{{ItemID: "item-1", TaskSupport: llm.TaskSupportNecessaryInference, PolicyRisk: llm.PolicyRiskSafe, Purpose: "p", Risk: "r"}}}},
 			PromptStore:        attest.NewPromptStore(),
 			Revoker:            &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
 			Clock:              func() time.Time { return now },
@@ -1496,7 +1520,7 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 				PromptTrust: identity.PromptTrustUnverified,
 			}},
 			Validator:          newTestValidator(t, cfg, k8sClient),
-			LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "allowed"}},
+			LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, ReasonCode: llm.ReasonCodeTaskCorroborated, Justification: "allowed", Items: []llm.ItemAssessment{{ItemID: "item-1", TaskSupport: llm.TaskSupportNecessaryInference, PolicyRisk: llm.PolicyRiskSafe, Purpose: "p", Risk: "r"}}}},
 			PromptStore:        attest.NewPromptStore(),
 			Revoker:            &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
 			Watcher:            watcher,
@@ -1928,7 +1952,7 @@ func TestStatusUpdateFailureDeletesLeakedEmptyPhaseCR(t *testing.T) {
 				PromptTrust: identity.PromptTrustUnverified,
 			}},
 			Validator:   newTestValidator(t, cfg, k8sClient),
-			LLMReviewer: &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "ok"}},
+			LLMReviewer: &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, ReasonCode: llm.ReasonCodeTaskCorroborated, Justification: "ok", Items: []llm.ItemAssessment{{ItemID: "item-1", TaskSupport: llm.TaskSupportNecessaryInference, PolicyRisk: llm.PolicyRiskSafe, Purpose: "p", Risk: "r"}}}},
 			PromptStore: attest.NewPromptStore(),
 			Revoker:     &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
 			Clock:       func() time.Time { return now },
@@ -2386,7 +2410,7 @@ func TestLLMAllowApprovesExactValidatedNAR(t *testing.T) {
 
 	k8sClient := newTestFakeClient(t, interceptor.Funcs{})
 	watcher := NewClientNARWatcher(k8sClient, WithPollInterval(10*time.Millisecond))
-	llmStub := &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "Reviewer-approved exactly as requested."}}
+	llmStub := &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, ReasonCode: llm.ReasonCodeTaskCorroborated, Justification: "Reviewer-approved exactly as requested.", Items: []llm.ItemAssessment{{ItemID: "item-1", TaskSupport: llm.TaskSupportNecessaryInference, PolicyRisk: llm.PolicyRiskSafe, Purpose: "p", Risk: "r"}}}}
 	srv, err := NewServer(Dependencies{
 		Config:    cfg,
 		K8sClient: k8sClient,
@@ -2531,7 +2555,7 @@ func TestLLMGrantExpiryClampTable(t *testing.T) {
 					PromptTrust: identity.PromptTrustUnverified,
 				}},
 				Validator:          newTestValidator(t, cfg, k8sClient),
-				LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, Justification: "ok"}},
+				LLMReviewer:        &stubLLMReviewer{decision: llm.Decision{Action: llm.ActionAllow, ReasonCode: llm.ReasonCodeTaskCorroborated, Justification: "ok", Items: []llm.ItemAssessment{{ItemID: "item-1", TaskSupport: llm.TaskSupportNecessaryInference, PolicyRisk: llm.PolicyRiskSafe, Purpose: "p", Risk: "r"}}}},
 				PromptStore:        attest.NewPromptStore(),
 				Revoker:            &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
 				Watcher:            watcher,

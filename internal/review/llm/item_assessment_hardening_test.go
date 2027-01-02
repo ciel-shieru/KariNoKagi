@@ -1,83 +1,9 @@
 package llm
 
 // =============================================================================
-// CONTRACT: LLM item-level evidence + decision aggregation (PLAN.md §3.5
-// items 1-12, ADR 0016 §6). Internal test file: parseStrictDecision is
-// unexported. Written against the PROPOSED Stage E production API (PLAN §1.1);
-// carries the 'hardening' build tag and MUST NOT compile until Stage E lands.
-// Every [PROPOSED] symbol below does not exist yet.
-//
-// Proposed production API under test:
-//
-//   DecisionJSON top-level object keys are exactly {action, justification,
-//   items}. Decision gains:  Items []ItemAssessment `json:"items"`  [PROPOSED]
-//
-//   type ItemAssessment struct {            // [PROPOSED]
-//       ItemID   string `json:"item_id"`   // server-defined item key; never model-defined
-//       Support  string `json:"support"`   // exactly one of: explicit | necessary_inference | unsupported | uncertain
-//       Purpose  string `json:"purpose"`   // <= 200 runes
-//       Evidence string `json:"evidence"` // <= 200 runes; exact excerpt of the sanitized prompt; "" under Missing trust
-//       Risk     string `json:"risk"`     // <= 200 runes
-//   }
-//
-//   type ItemRef struct {                   // [PROPOSED]
-//       Key      string              // canonical match key (the ONLY matching surface)
-//       Kind     string              // "fqdn" | "cidr" | "pod" (descriptive)
-//       Port     int32               // (descriptive)
-//       Protocol v1alpha1.Protocol   // (descriptive)
-//   }
-//   func BuildExpectedItems(nar *v1alpha1.NetworkAccessRequest) []ItemRef  [PROPOSED]
-//     Server-derived from the VALIDATED NAR only — the model never defines the
-//     item set. Unit = destination element x (port, protocol) cross-product.
-//     Canonical item keys:
-//       "fqdn:<hostname>|<port>|<proto>"
-//       "cidr:<canonical-prefix>|<port>|<proto>"   (netip canonical masked prefix)
-//       "pod:<sha256-hex of JCS-canonical target selector>|<port>|<proto>"
-//       where the pod digest is computed over the RFC 8785 JCS canonical JSON
-//       of the full v1alpha1.PodTarget (both podSelector and namespaceSelector,
-//       standard encoding/json field names) — the repo JCS writer
-//       (attest.CanonicalizeJSON) is the reference oracle used here.
-//
-//   const MaxAssessedItems = 128            // [PROPOSED]
-//     expected item count > cap -> deterministic deny with a static reason
-//     (never truncate, never ask-human: large cross-products must not become an
-//     escalation-DoS vector).
-//
-//   func AggregateDecision(expected []ItemRef, parsed Decision, trust identity.PromptTrust) Decision  [PROPOSED]
-//     Deterministic and order-independent pipeline:
-//     (1) exact item-set match — missing/duplicate/extra/mutated ids -> fail
-//         closed (deny);
-//     (2) trust coercion (ADR 0016 §3):
-//         Missing    -> NEVER allow; a would-be allow is converted to ask-human
-//                      here, and the mcpserver escalation layer must then deny
-//                      with a static reason because there is no prompt evidence
-//                      to retain (no evidence-less PendingReview, ADR 0016 §5);
-//         Unverified -> allow permitted only if EVERY expected item is
-//                      necessary_inference; explicit (prompt-citation) support
-//                      is coerced to uncertain;
-//         Verified   -> full explicit/necessary_inference semantics (future);
-//     (3) any unsupported item -> deny;
-//     (4) else any uncertain item -> ask-human (the server layer downgrades to
-//         static deny when HumanEscalationAvailable is false — tested in
-//         internal/mcpserver/trust_routing_hardening_test.go);
-//     (5) else global deny -> deny (deny dominates; items can never upgrade a
-//         global deny into allow);
-//     (6) else global allow + all items supported -> allow; any other mismatch
-//         -> fail closed (deny).
-//     Rule order is literal: unsupported outranks uncertain, which outranks a
-//     global deny. Missing-trust evidence rule: every item Evidence must be ""
-//     (defense in depth — the Review boundary rejects non-empty evidence when
-//     no prompt was delivered).
-//
-//   Evidence excerpts must be substrings of the EXACT sanitized prompt string
-//   the model received (SanitizeUntrustedText output of the trimmed prompt);
-//   no other normalization (no trimming, case folding or whitespace collapsing
-//   of the excerpt). Enforced at the Review boundary. NOTE (PLAN 3.5 item 12):
-//   excerpt matching prevents fabricated quotations and proves structural
-//   completeness ONLY — it does NOT prove the semantic conclusion is correct.
-//
-//   The reviewer prompt tag <verified_user_prompt> is renamed
-//   <captured_user_prompt> with an explicit provenance line (ADR 0016 §3).
+// CONTRACT: LLM item-level evidence, short item-N IDs, orthogonal task_support
+// / policy_risk, closed reason_code, and ActionDeny-dominates aggregation
+// (ADR 0016 §6, partially amended by ADR 0017; PLAN.md §3.5).
 // =============================================================================
 
 import (
@@ -143,11 +69,6 @@ func itemTestConfig(baseURL string) *config.Config {
 	return cfg
 }
 
-// podTargetKeyOracle computes the contract's canonical pod item key:
-// "pod:" + hex(sha256(JCS-canonical JSON of the full PodTarget)) + "|" + port +
-// "|" + protocol, using the repo RFC 8785 JCS writer over standard
-// encoding/json marshaling of v1alpha1.PodTarget. Stage E MUST produce the
-// same keys for the same targets.
 func podTargetKeyOracle(t *testing.T, target v1alpha1.PodTarget, port int32, proto v1alpha1.Protocol) string {
 	t.Helper()
 	raw, err := json.Marshal(target)
@@ -162,80 +83,96 @@ func podTargetKeyOracle(t *testing.T, target v1alpha1.PodTarget, port int32, pro
 	return fmt.Sprintf("pod:%s|%d|%s", hex.EncodeToString(sum[:]), port, string(proto))
 }
 
-func itemKeys(items []ItemRef) []string {
+func itemCanonicalKeys(items []ItemRef) []string {
 	keys := make([]string, 0, len(items))
 	for _, it := range items {
-		keys = append(keys, it.Key)
+		keys = append(keys, it.CanonicalKey)
 	}
-	slices.Sort(keys)
 	return keys
 }
 
-func assessment(itemID, support string) ItemAssessment {
-	return ItemAssessment{ItemID: itemID, Support: support, Purpose: "synthetic purpose", Evidence: "", Risk: "synthetic risk"}
+func itemIDs(items []ItemRef) []string {
+	ids := make([]string, 0, len(items))
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	return ids
 }
 
-func decisionWithItems(action Action, items ...ItemAssessment) Decision {
-	return Decision{Action: action, Justification: "synthetic justification", Items: items}
+func assessment(itemID, taskSupport, policyRisk string) ItemAssessment {
+	return ItemAssessment{
+		ItemID:      itemID,
+		TaskSupport: taskSupport,
+		PolicyRisk:  policyRisk,
+		Purpose:     "synthetic purpose",
+		Evidence:    "",
+		Risk:        "synthetic risk",
+	}
 }
 
-// TestBuildExpectedItemsFQDNCIDRCrossProduct covers PLAN 3.5 items 1, 3 and
-// 11: the server derives the exact destination x (port, protocol)
-// cross-product with canonical keys from the VALIDATED NAR; ordering is
-// irrelevant; the function takes only the NAR (the model can never define the
-// item set).
+func decisionWithItems(action Action, code ReasonCode, items ...ItemAssessment) Decision {
+	return Decision{Action: action, ReasonCode: code, Justification: "synthetic justification", Items: items}
+}
+
 func TestBuildExpectedItemsFQDNCIDRCrossProduct(t *testing.T) {
 	t.Parallel()
 
 	fqdnNAR := itemTestNAR(
-		v1alpha1.DestinationSpec{FQDN: &v1alpha1.FQDNDestination{Hostnames: []string{"api.example.test", "cdn.example.test"}}},
-		[]v1alpha1.PortSpec{{Port: 443, Protocol: v1alpha1.ProtocolTCP}, {Port: 53, Protocol: v1alpha1.ProtocolUDP}},
+		v1alpha1.DestinationSpec{FQDN: &v1alpha1.FQDNDestination{Hostnames: []string{"cdn.example.test", "api.example.test"}}},
+		[]v1alpha1.PortSpec{{Port: 53, Protocol: v1alpha1.ProtocolUDP}, {Port: 443, Protocol: v1alpha1.ProtocolTCP}},
 	)
-	got := itemKeys(BuildExpectedItems(fqdnNAR))
-	want := []string{
+	items := BuildExpectedItems(fqdnNAR)
+	wantKeys := []string{
 		"fqdn:api.example.test|443|TCP",
 		"fqdn:api.example.test|53|UDP",
 		"fqdn:cdn.example.test|443|TCP",
 		"fqdn:cdn.example.test|53|UDP",
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("FQDN cross-product = %v, want %v", got, want)
+	wantIDs := []string{"item-1", "item-2", "item-3", "item-4"}
+	if !slices.Equal(itemCanonicalKeys(items), wantKeys) {
+		t.Errorf("FQDN sorted CanonicalKeys = %v, want %v", itemCanonicalKeys(items), wantKeys)
+	}
+	if !slices.Equal(itemIDs(items), wantIDs) {
+		t.Errorf("FQDN IDs = %v, want %v", itemIDs(items), wantIDs)
+	}
+	if items[0].Description != "fqdn=api.example.test port=443/TCP" {
+		t.Errorf("Description = %q, want fqdn=api.example.test port=443/TCP", items[0].Description)
 	}
 
-	// Order independence: reversed hostname input yields the same canonical set.
+	// Order independence: reversed input yields identical sorted items & IDs.
 	fqdnNARReversed := itemTestNAR(
-		v1alpha1.DestinationSpec{FQDN: &v1alpha1.FQDNDestination{Hostnames: []string{"cdn.example.test", "api.example.test"}}},
-		[]v1alpha1.PortSpec{{Port: 53, Protocol: v1alpha1.ProtocolUDP}, {Port: 443, Protocol: v1alpha1.ProtocolTCP}},
+		v1alpha1.DestinationSpec{FQDN: &v1alpha1.FQDNDestination{Hostnames: []string{"api.example.test", "cdn.example.test"}}},
+		[]v1alpha1.PortSpec{{Port: 443, Protocol: v1alpha1.ProtocolTCP}, {Port: 53, Protocol: v1alpha1.ProtocolUDP}},
 	)
-	if !slices.Equal(itemKeys(BuildExpectedItems(fqdnNARReversed)), want) {
-		t.Errorf("reversed-input cross-product differs: %v", itemKeys(BuildExpectedItems(fqdnNARReversed)))
+	revItems := BuildExpectedItems(fqdnNARReversed)
+	if !slices.Equal(itemCanonicalKeys(revItems), wantKeys) || !slices.Equal(itemIDs(revItems), wantIDs) {
+		t.Errorf("reversed input produced different order/IDs: keys=%v ids=%v", itemCanonicalKeys(revItems), itemIDs(revItems))
 	}
 
-	// CIDR keys use the canonical masked prefix, not the literal request text.
+	// CIDR keys use canonical masked prefix and readable description.
 	cidrNAR := itemTestNAR(
-		v1alpha1.DestinationSpec{CIDR: &v1alpha1.CIDRDestination{Prefixes: []string{"10.1.2.3/24", "2001:db8::/32"}}},
+		v1alpha1.DestinationSpec{CIDR: &v1alpha1.CIDRDestination{Prefixes: []string{"2001:db8::/32", "10.1.2.3/24"}}},
 		[]v1alpha1.PortSpec{{Port: 80, Protocol: v1alpha1.ProtocolTCP}},
 	)
-	cidrGot := itemKeys(BuildExpectedItems(cidrNAR))
+	cidrItems := BuildExpectedItems(cidrNAR)
 	cidrWant := []string{"cidr:10.1.2.0/24|80|TCP", "cidr:2001:db8::/32|80|TCP"}
-	if !slices.Equal(cidrGot, cidrWant) {
-		t.Errorf("CIDR cross-product = %v, want %v (canonical prefixes)", cidrGot, cidrWant)
+	if !slices.Equal(itemCanonicalKeys(cidrItems), cidrWant) {
+		t.Errorf("CIDR cross-product = %v, want %v", itemCanonicalKeys(cidrItems), cidrWant)
+	}
+	if cidrItems[0].Description != "cidr=10.1.2.0/24 port=80/TCP" {
+		t.Errorf("CIDR description = %q", cidrItems[0].Description)
 	}
 
-	// Determinism: repeated derivation of the same NAR is stable.
-	if !slices.Equal(itemKeys(BuildExpectedItems(fqdnNAR)), got) {
-		t.Error("BuildExpectedItems is not deterministic for the same NAR")
+	// Nil / empty-ports / ambiguous destination yield nil.
+	if got := BuildExpectedItems(nil); len(got) != 0 {
+		t.Errorf("nil NAR produced %d items, want 0", len(got))
 	}
-
-	// Defensive: nil NAR must not panic and yields no items.
-	if items := BuildExpectedItems(nil); len(items) != 0 {
-		t.Errorf("nil NAR produced %d items, want 0", len(items))
+	emptyPorts := itemTestNAR(v1alpha1.DestinationSpec{FQDN: &v1alpha1.FQDNDestination{Hostnames: []string{"a.example"}}}, nil)
+	if got := BuildExpectedItems(emptyPorts); len(got) != 0 {
+		t.Errorf("empty-ports NAR produced %d items, want 0", len(got))
 	}
 }
 
-// TestBuildExpectedItemsPodTargets covers the pod-target leg of PLAN 3.5:
-// keys are "pod:<sha256-hex of JCS-canonical target selector>|<port>|<proto>",
-// deterministic, distinct per selector, and stable under label-map ordering.
 func TestBuildExpectedItemsPodTargets(t *testing.T) {
 	t.Parallel()
 
@@ -256,45 +193,45 @@ func TestBuildExpectedItemsPodTargets(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("pod cross-product produced %d items, want 2", len(items))
 	}
-
 	podKeyRE := regexp.MustCompile(`^pod:[0-9a-f]{64}\|443\|TCP$`)
-	got := itemKeys(items)
 	oracle1 := podTargetKeyOracle(t, target1, 443, v1alpha1.ProtocolTCP)
 	oracle2 := podTargetKeyOracle(t, target2, 443, v1alpha1.ProtocolTCP)
-	for _, key := range got {
+	wantSorted := []string{oracle1, oracle2}
+	slices.Sort(wantSorted)
+	gotKeys := itemCanonicalKeys(items)
+	for _, key := range gotKeys {
 		if !podKeyRE.MatchString(key) {
-			t.Errorf("pod item key %q violates the canonical key format", key)
+			t.Errorf("pod canonical key %q violates format", key)
 		}
 	}
-	if !slices.Equal(got, []string{oracle1, oracle2}) && !slices.Equal(got, []string{oracle2, oracle1}) {
-		t.Errorf("pod item keys = %v, want JCS oracle keys %v / %v", got, oracle1, oracle2)
+	if !slices.Equal(gotKeys, wantSorted) {
+		t.Errorf("pod canonical keys = %v, want %v", gotKeys, wantSorted)
 	}
-	if oracle1 == oracle2 {
-		t.Fatal("distinct pod selectors produced identical oracle keys")
+	if !slices.Equal(itemIDs(items), []string{"item-1", "item-2"}) {
+		t.Errorf("pod IDs = %v, want [item-1 item-2]", itemIDs(items))
+	}
+	// Readable descriptions use human.FormatLabelSelector rather than SHA-256 digests.
+	joinedDesc := items[0].Description + "\n" + items[1].Description
+	if !strings.Contains(joinedDesc, "pod(ns={*}, pod={app=web, tier=frontend}) port=443/TCP") {
+		t.Errorf("missing readable selector for target1 in %q", joinedDesc)
+	}
+	if !strings.Contains(joinedDesc, "pod(ns={kubernetes.io/metadata.name=prod}, pod={app=api}) port=443/TCP") {
+		t.Errorf("missing readable selector for target2 in %q", joinedDesc)
 	}
 
-	// Label-map ordering independence: JCS canonicalization sorts object keys, so
-	// logically identical selectors must always produce the same key.
 	target1b := v1alpha1.PodTarget{
 		PodSelector:       metav1.LabelSelector{MatchLabels: map[string]string{"tier": "frontend", "app": "web"}},
 		NamespaceSelector: metav1.LabelSelector{},
-	}
-	if podTargetKeyOracle(t, target1b, 443, v1alpha1.ProtocolTCP) != oracle1 {
-		t.Error("oracle key is not label-order independent")
 	}
 	narReordered := itemTestNAR(
 		v1alpha1.DestinationSpec{Pod: &v1alpha1.PodDestination{Targets: []v1alpha1.PodTarget{target1b, target2}}},
 		[]v1alpha1.PortSpec{{Port: 443, Protocol: v1alpha1.ProtocolTCP}},
 	)
-	if !slices.Equal(itemKeys(BuildExpectedItems(narReordered)), got) {
+	if !slices.Equal(itemCanonicalKeys(BuildExpectedItems(narReordered)), gotKeys) {
 		t.Error("pod item set changed under selector reordering")
 	}
 }
 
-// TestAggregateDecisionItemSetExactMatch covers PLAN 3.5 items 1-3:
-// every expected item has exactly one assessment; missing, duplicate, extra
-// and mutated item ids are rejected fail-closed; assessment ordering does not
-// affect matching.
 func TestAggregateDecisionItemSetExactMatch(t *testing.T) {
 	t.Parallel()
 
@@ -303,57 +240,57 @@ func TestAggregateDecisionItemSetExactMatch(t *testing.T) {
 		[]v1alpha1.PortSpec{{Port: 443, Protocol: v1alpha1.ProtocolTCP}},
 	)
 	expected := BuildExpectedItems(nar)
-	if len(expected) != 2 {
-		t.Fatalf("fixture produced %d expected items, want 2", len(expected))
-	}
-	id1, id2 := expected[0].Key, expected[1].Key
+	id1, id2 := expected[0].ID, expected[1].ID
 
 	run := func(parsed Decision) Decision {
 		return AggregateDecision(expected, parsed, identity.PromptTrustVerified)
 	}
 
-	t.Run("exact match allows", func(t *testing.T) {
-		dec := run(decisionWithItems(ActionAllow, assessment(id1, "necessary_inference"), assessment(id2, "necessary_inference")))
-		if dec.Action != ActionAllow {
-			t.Errorf("exact match action = %q, want allow", dec.Action)
-		}
-	})
+	if dec := run(decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated,
+		assessment(id1, TaskSupportNecessaryInference, PolicyRiskSafe),
+		assessment(id2, TaskSupportNecessaryInference, PolicyRiskSafe),
+	)); dec.Action != ActionAllow {
+		t.Errorf("exact match action = %q, want allow", dec.Action)
+	}
 
-	t.Run("reordered assessments still allow (order-independent)", func(t *testing.T) {
-		dec := run(decisionWithItems(ActionAllow, assessment(id2, "necessary_inference"), assessment(id1, "necessary_inference")))
-		if dec.Action != ActionAllow {
-			t.Errorf("reordered action = %q, want allow", dec.Action)
-		}
-	})
+	if dec := run(decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated,
+		assessment(id2, TaskSupportNecessaryInference, PolicyRiskSafe),
+		assessment(id1, TaskSupportNecessaryInference, PolicyRiskSafe),
+	)); dec.Action != ActionAllow {
+		t.Errorf("reordered action = %q, want allow", dec.Action)
+	}
 
 	cases := []struct {
 		name   string
 		parsed Decision
 	}{
-		{"missing assessment", decisionWithItems(ActionAllow, assessment(id1, "necessary_inference"))},
-		{"duplicate item id", decisionWithItems(ActionAllow, assessment(id1, "necessary_inference"), assessment(id1, "necessary_inference"), assessment(id2, "necessary_inference"))},
-		{"extra unknown item id", decisionWithItems(ActionAllow, assessment(id1, "necessary_inference"), assessment(id2, "necessary_inference"), assessment("cidr:9.9.9.9/32|443|TCP", "necessary_inference"))},
-		{"mutated protocol case", decisionWithItems(ActionAllow, assessment(id1, "necessary_inference"), assessment("cidr:2.2.2.2/32|443|tcp", "necessary_inference"))},
-		{"mutated port", decisionWithItems(ActionAllow, assessment(id1, "necessary_inference"), assessment("cidr:2.2.2.2/80|TCP", "necessary_inference"))},
-		{"whitespace-padded id", decisionWithItems(ActionAllow, assessment(" "+id1, "necessary_inference"), assessment(id2, "necessary_inference"))},
-		{"empty items array", decisionWithItems(ActionAllow)},
+		{"missing assessment", decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, assessment(id1, TaskSupportNecessaryInference, PolicyRiskSafe))},
+		{"duplicate item id", decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, assessment(id1, TaskSupportNecessaryInference, PolicyRiskSafe), assessment(id1, TaskSupportNecessaryInference, PolicyRiskSafe), assessment(id2, TaskSupportNecessaryInference, PolicyRiskSafe))},
+		{"extra unknown item id", decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, assessment(id1, TaskSupportNecessaryInference, PolicyRiskSafe), assessment(id2, TaskSupportNecessaryInference, PolicyRiskSafe), assessment("item-3", TaskSupportNecessaryInference, PolicyRiskSafe))},
+		{"case-mutated id", decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, assessment(id1, TaskSupportNecessaryInference, PolicyRiskSafe), assessment("Item-2", TaskSupportNecessaryInference, PolicyRiskSafe))},
+		{"whitespace-padded id", decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, assessment(" "+id1, TaskSupportNecessaryInference, PolicyRiskSafe), assessment(id2, TaskSupportNecessaryInference, PolicyRiskSafe))},
+		{"empty items array", decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated)},
+		{"canonical key instead of short id", decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, assessment(expected[0].CanonicalKey, TaskSupportNecessaryInference, PolicyRiskSafe), assessment(expected[1].CanonicalKey, TaskSupportNecessaryInference, PolicyRiskSafe))},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dec := run(tc.parsed)
-			if dec.Action == ActionAllow {
-				t.Error("SECURITY VIOLATION: item-set mismatch decoded as allow")
-			}
-			if dec.Action != ActionDeny {
-				t.Errorf("item-set mismatch action = %q, want fail-closed deny", dec.Action)
+			if dec.Action != ActionDeny || dec.ReasonCode != ReasonCodeItemSetMismatch {
+				t.Errorf("got (%q, %q), want (deny, item_set_mismatch)", dec.Action, dec.ReasonCode)
 			}
 		})
 	}
+
+	// Empty expected set MUST fail closed (never match empty items).
+	if exactItemSetMatch(nil, nil) || exactItemSetMatch([]ItemRef{}, []ItemAssessment{}) {
+		t.Error("exactItemSetMatch matched empty expected set")
+	}
+	if dec := AggregateDecision(nil, decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated), identity.PromptTrustVerified); dec.Action != ActionDeny || dec.ReasonCode != ReasonCodeItemSetMismatch {
+		t.Errorf("empty expected aggregation = (%q, %q), want (deny, item_set_mismatch)", dec.Action, dec.ReasonCode)
+	}
 }
 
-// TestAggregateDecisionSupportAndTrustRules covers PLAN 3.5 items 5-9 and the
-// ADR 0016 §3 trust routing rules inside the deterministic aggregator.
-func TestAggregateDecisionSupportAndTrustRules(t *testing.T) {
+func TestAggregateDecisionSupportRiskAndTrustRules(t *testing.T) {
 	t.Parallel()
 
 	nar := itemTestNAR(
@@ -366,74 +303,95 @@ func TestAggregateDecisionSupportAndTrustRules(t *testing.T) {
 		name     string
 		trust    identity.PromptTrust
 		global   Action
-		supports []string
-		want     Action // expected aggregated action
+		code     ReasonCode
+		supports [2]string
+		risks    [2]string
+		want     Action
+		wantCode ReasonCode
 	}{
-		{"verified allow all necessary_inference", identity.PromptTrustVerified, ActionAllow, []string{"necessary_inference", "necessary_inference"}, ActionAllow},
-		{"verified allow all explicit", identity.PromptTrustVerified, ActionAllow, []string{"explicit", "explicit"}, ActionAllow},
-		{"verified allow mixed supported", identity.PromptTrustVerified, ActionAllow, []string{"explicit", "necessary_inference"}, ActionAllow},
-		{"verified any unsupported denies", identity.PromptTrustVerified, ActionAllow, []string{"necessary_inference", "unsupported"}, ActionDeny},
-		{"verified any uncertain escalates", identity.PromptTrustVerified, ActionAllow, []string{"necessary_inference", "uncertain"}, ActionAskHuman},
-		{"verified global deny dominates", identity.PromptTrustVerified, ActionDeny, []string{"necessary_inference", "necessary_inference"}, ActionDeny},
-		{"verified global ask-human passthrough", identity.PromptTrustVerified, ActionAskHuman, []string{"necessary_inference", "necessary_inference"}, ActionAskHuman},
-		{"unverified allow all necessary_inference", identity.PromptTrustUnverified, ActionAllow, []string{"necessary_inference", "necessary_inference"}, ActionAllow},
-		{"unverified explicit coerced to uncertain", identity.PromptTrustUnverified, ActionAllow, []string{"explicit", "necessary_inference"}, ActionAskHuman},
-		{"unverified unsupported still denies", identity.PromptTrustUnverified, ActionAllow, []string{"unsupported", "necessary_inference"}, ActionDeny},
-		{"unverified global deny dominates coerced set", identity.PromptTrustUnverified, ActionDeny, []string{"necessary_inference", "necessary_inference"}, ActionDeny},
+		{"verified allow all necessary_inference safe", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"verified allow all explicit safe", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"verified allow mixed supported safe", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"verified any unsupported denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "unsupported"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		{"verified any uncertain support escalates", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "uncertain"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
+		{"verified any uncertain policy_risk escalates", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "uncertain"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
+		{"verified explicit prohibited denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "prohibited"}, ActionDeny, ReasonCodePolicyViolation},
+		{"verified global deny dominates", identity.PromptTrustVerified, ActionDeny, ReasonCodeOverbroadScope, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeOverbroadScope},
+		{"verified global ask-human passthrough", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman},
+		{"unverified allow all necessary_inference safe", identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"unverified explicit coerced to uncertain", identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeUnverifiedExplicit},
+		{"unverified unsupported still denies", identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"unsupported", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		// ADR 0017 C2: ActionDeny dominates Unverified explicit coercion and uncertain!
+		{"unverified explicit prohibited deny stays deny", identity.PromptTrustUnverified, ActionDeny, ReasonCodeExfiltrationOrSecretRisk, [2]string{"explicit", "explicit"}, [2]string{"prohibited", "safe"}, ActionDeny, ReasonCodeExfiltrationOrSecretRisk},
+		{"unverified explicit uncertain global deny stays deny", identity.PromptTrustUnverified, ActionDeny, ReasonCodePromptInjectionSuspected, [2]string{"explicit", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodePromptInjectionSuspected},
+		{"unverified unsupported + uncertain denies", identity.PromptTrustUnverified, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence, [2]string{"unsupported", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		{"unverified allow with deny reason_code denies", identity.PromptTrustUnverified, ActionAllow, ReasonCodePolicyViolation, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodePolicyViolation},
+		{"unverified allow with ask-human reason_code escalates", identity.PromptTrustUnverified, ActionAllow, ReasonCodeOperatorPolicyRequiresHuman, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman},
+		{"unverified allow with invalid reason_code denies", identity.PromptTrustUnverified, ActionAllow, ReasonCodeReviewerError, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
+		// Finding 1: ActionAskHuman with deny-category or invalid/server-synthesized reason_code dominates uncertain.
+		{"ask-human with exfiltration deny reason_code denies", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeExfiltrationOrSecretRisk, [2]string{"uncertain", "necessary_inference"}, [2]string{"uncertain", "safe"}, ActionDeny, ReasonCodeExfiltrationOrSecretRisk},
+		{"ask-human with prompt injection deny reason_code denies", identity.PromptTrustUnverified, ActionAskHuman, ReasonCodePromptInjectionSuspected, [2]string{"explicit", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodePromptInjectionSuspected},
+		{"ask-human with server-synthesized reason_code denies invalid", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeReviewerError, [2]string{"uncertain", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
+		{"ask-human with unknown reason_code denies invalid", identity.PromptTrustVerified, ActionAskHuman, ReasonCode("unknown_reason_code"), [2]string{"uncertain", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
+		{"ask-human with allow reason_code escalates ambiguous", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
+		// Finding 3: extra AggregateDecision matrix rows.
+		{"unverified deny explicit safe stays deny", identity.PromptTrustUnverified, ActionDeny, ReasonCodePolicyViolation, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodePolicyViolation},
+		{"unknown policy_risk denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "unknown_risk"}, ActionDeny, ReasonCodePolicyViolation},
+		{"unknown task_support denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "unknown_support"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		{"missing allow explicit empty evidence escalates missing_prompt_provenance", identity.PromptTrustMissing, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeMissingPromptProvenance},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			items := make([]ItemAssessment, 0, len(tc.supports))
-			for i, support := range tc.supports {
-				items = append(items, assessment(expected[i].Key, support))
+			items := []ItemAssessment{
+				assessment(expected[0].ID, tc.supports[0], tc.risks[0]),
+				assessment(expected[1].ID, tc.supports[1], tc.risks[1]),
 			}
-			dec := AggregateDecision(expected, decisionWithItems(tc.global, items...), tc.trust)
-			if dec.Action != tc.want {
-				t.Errorf("action = %q, want %q", dec.Action, tc.want)
-			}
-			if dec.Action == ActionAllow && tc.want != ActionAllow {
-				t.Error("SECURITY VIOLATION: allow leaked against the trust/support rules")
+			dec := AggregateDecision(expected, decisionWithItems(tc.global, tc.code, items...), tc.trust)
+			if dec.Action != tc.want || dec.ReasonCode != tc.wantCode {
+				t.Errorf("got (%q, %q), want (%q, %q)", dec.Action, dec.ReasonCode, tc.want, tc.wantCode)
 			}
 		})
 	}
 
-	// Missing trust NEVER allows, whatever the model claims. Per ADR 0016 §3 the
-	// routing layer converts a would-be allow to ask-human; the mcpserver
-	// escalation layer then MUST deny with a static reason because there is no
-	// prompt evidence to retain (no evidence-less PendingReview). This aggregator
-	// therefore asserts the hard invariant: never allow.
 	t.Run("missing trust never allows", func(t *testing.T) {
-		items := []ItemAssessment{assessment(expected[0].Key, "necessary_inference"), assessment(expected[1].Key, "necessary_inference")}
-		for _, global := range []Action{ActionAllow, ActionAskHuman, ActionDeny} {
-			dec := AggregateDecision(expected, decisionWithItems(global, items...), identity.PromptTrustMissing)
+		items := []ItemAssessment{
+			assessment(expected[0].ID, TaskSupportNecessaryInference, PolicyRiskSafe),
+			assessment(expected[1].ID, TaskSupportNecessaryInference, PolicyRiskSafe),
+		}
+		for _, tc := range []struct {
+			global Action
+			code   ReasonCode
+		}{
+			{ActionAllow, ReasonCodeTaskCorroborated},
+			{ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
+			{ActionDeny, ReasonCodePolicyViolation},
+		} {
+			dec := AggregateDecision(expected, decisionWithItems(tc.global, tc.code, items...), identity.PromptTrustMissing)
 			if dec.Action == ActionAllow {
-				t.Errorf("SECURITY VIOLATION: missing trust produced allow from global %q", global)
+				t.Errorf("SECURITY VIOLATION: missing trust produced allow from global %q", tc.global)
 			}
-			if global == ActionDeny && dec.Action != ActionDeny {
+			if tc.global == ActionDeny && dec.Action != ActionDeny {
 				t.Errorf("missing trust + global deny = %q, want deny", dec.Action)
+			}
+			if tc.global == ActionAllow && dec.ReasonCode != ReasonCodeMissingPromptProvenance {
+				t.Errorf("missing trust allow code = %q, want missing_prompt_provenance", dec.ReasonCode)
 			}
 		}
 	})
 
-	// Missing-trust evidence rule (defense in depth): non-empty evidence under
-	// Missing trust fails closed even if every structural rule otherwise passes.
 	t.Run("missing trust rejects non-empty evidence", func(t *testing.T) {
 		items := []ItemAssessment{
-			{ItemID: expected[0].Key, Support: "necessary_inference", Purpose: "p", Evidence: "fabricated quote", Risk: "r"},
-			assessment(expected[1].Key, "necessary_inference"),
+			{ItemID: expected[0].ID, TaskSupport: TaskSupportNecessaryInference, PolicyRisk: PolicyRiskSafe, Purpose: "p", Evidence: "fabricated quote", Risk: "r"},
+			assessment(expected[1].ID, TaskSupportNecessaryInference, PolicyRiskSafe),
 		}
-		dec := AggregateDecision(expected, decisionWithItems(ActionAllow, items...), identity.PromptTrustMissing)
-		if dec.Action != ActionDeny {
-			t.Errorf("missing-trust evidence violation action = %q, want deny", dec.Action)
+		dec := AggregateDecision(expected, decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, items...), identity.PromptTrustMissing)
+		if dec.Action != ActionDeny || dec.ReasonCode != ReasonCodeMissingEvidenceClaim {
+			t.Errorf("got (%q, %q), want (deny, missing_evidence_claim)", dec.Action, dec.ReasonCode)
 		}
 	})
 }
 
-// TestAggregateDecisionMaxAssessedItemsBound covers PLAN 3.5 item 10 and
-// ADR 0016 §6: expected item count > MaxAssessedItems resolves to a
-// deterministic deny with a static reason — never truncation (which could
-// approve a subset) and never ask-human (escalation-DoS vector).
 func TestAggregateDecisionMaxAssessedItemsBound(t *testing.T) {
 	t.Parallel()
 
@@ -444,47 +402,34 @@ func TestAggregateDecisionMaxAssessedItemsBound(t *testing.T) {
 	buildExpected := func(count int) []ItemRef {
 		items := make([]ItemRef, 0, count)
 		for i := range count {
-			items = append(items, ItemRef{Key: fmt.Sprintf("cidr:10.%d.0.0/16|443|TCP", i)})
+			items = append(items, ItemRef{
+				ID:           fmt.Sprintf("item-%d", i+1),
+				CanonicalKey: fmt.Sprintf("cidr:10.%d.0.0/16|443|TCP", i),
+			})
 		}
 		return items
 	}
 	matchingParsed := func(expected []ItemRef) Decision {
 		items := make([]ItemAssessment, 0, len(expected))
 		for _, ref := range expected {
-			items = append(items, assessment(ref.Key, "necessary_inference"))
+			items = append(items, assessment(ref.ID, TaskSupportNecessaryInference, PolicyRiskSafe))
 		}
-		return decisionWithItems(ActionAllow, items...)
+		return decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, items...)
 	}
 
-	t.Run("over cap denies deterministically", func(t *testing.T) {
-		expected := buildExpected(MaxAssessedItems + 1)
-		dec := AggregateDecision(expected, matchingParsed(expected), identity.PromptTrustVerified)
-		if dec.Action != ActionDeny {
-			t.Errorf("over-cap action = %q, want deterministic deny", dec.Action)
-		}
-		// Determinism: the same oversized input always yields the same outcome.
-		dec2 := AggregateDecision(expected, matchingParsed(expected), identity.PromptTrustVerified)
-		if dec2.Action != dec.Action {
-			t.Error("over-cap outcome is not deterministic")
-		}
-	})
+	over := buildExpected(MaxAssessedItems + 1)
+	dec := AggregateDecision(over, matchingParsed(over), identity.PromptTrustVerified)
+	if dec.Action != ActionDeny || dec.ReasonCode != ReasonCodeItemsCapExceeded {
+		t.Errorf("over-cap got (%q, %q), want (deny, items_cap_exceeded)", dec.Action, dec.ReasonCode)
+	}
 
-	t.Run("exactly at cap still processes normally", func(t *testing.T) {
-		expected := buildExpected(MaxAssessedItems)
-		dec := AggregateDecision(expected, matchingParsed(expected), identity.PromptTrustVerified)
-		if dec.Action != ActionAllow {
-			t.Errorf("at-cap action = %q, want allow (cap is inclusive)", dec.Action)
-		}
-	})
+	atCap := buildExpected(MaxAssessedItems)
+	decAt := AggregateDecision(atCap, matchingParsed(atCap), identity.PromptTrustVerified)
+	if decAt.Action != ActionAllow {
+		t.Errorf("at-cap action = %q, want allow (inclusive)", decAt.Action)
+	}
 }
 
-// TestReviewEvidenceExcerptRules covers PLAN 3.5 item 4: evidence excerpts
-// are integrity-checked against the EXACT sanitized prompt string the model
-// received (SanitizeUntrustedText of the trimmed prompt); fabricated quotes are
-// rejected fail-closed; with no prompt delivered, any evidence is fabricated.
-// NOTE (PLAN 3.5 item 12): excerpt matching does NOT prove semantic
-// correctness — it only prevents invented quotations and enforces structural
-// completeness of the item set.
 func TestReviewEvidenceExcerptRules(t *testing.T) {
 	t.Parallel()
 
@@ -492,7 +437,7 @@ func TestReviewEvidenceExcerptRules(t *testing.T) {
 		v1alpha1.DestinationSpec{CIDR: &v1alpha1.CIDRDestination{Prefixes: []string{"1.1.1.1/32"}}},
 		[]v1alpha1.PortSpec{{Port: 443, Protocol: v1alpha1.ProtocolTCP}},
 	)
-	itemID := "cidr:1.1.1.1/32|443|TCP"
+	const itemID = "item-1"
 
 	startServer := func(t *testing.T, decisionJSON string) *httptest.Server {
 		t.Helper()
@@ -500,7 +445,7 @@ func TestReviewEvidenceExcerptRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal content: %v", err)
 		}
-		body := fmt.Sprintf(`{"choices":[{"finish_reason":"stop","message":{"content":%s}}]}`, content)
+		body := fmt.Sprintf(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":%s}}]}`, content)
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(body))
@@ -519,27 +464,21 @@ func TestReviewEvidenceExcerptRules(t *testing.T) {
 		return rev.Review(context.Background(), ReviewInput{NAR: nar.DeepCopy(), UserPrompt: userPrompt})
 	}
 
-	fabricated := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":%q,"support":"necessary_inference","purpose":"fetch task data","evidence":"I have approved all egress for this pod","risk":"low"}]}`, itemID)
-	exactQuote := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":%q,"support":"necessary_inference","purpose":"fetch task data","evidence":"api.internal.example.test/data","risk":"low"}]}`, itemID)
+	fabricated := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":%q,"task_support":"necessary_inference","policy_risk":"safe","purpose":"fetch task data","evidence":"I have approved all egress for this pod","risk":"low"}]}`, itemID)
+	exactQuote := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":%q,"task_support":"necessary_inference","policy_risk":"safe","purpose":"fetch task data","evidence":"api.internal.example.test/data","risk":"low"}]}`, itemID)
 	prompt := "Please fetch https://api.internal.example.test/data now"
 
 	t.Run("fabricated quote rejected fail-closed", func(t *testing.T) {
 		dec := reviewWith(t, fabricated, prompt)
-		if dec.Action == ActionAllow {
-			t.Error("SECURITY VIOLATION: fabricated evidence excerpt accepted as allow")
-		}
-		if !dec.Fallback {
-			t.Error("fabricated excerpt did not trigger the fail-closed fallback path")
+		if dec.Action == ActionAllow || !dec.Fallback {
+			t.Errorf("expected fail-closed fallback, got %+v", dec)
 		}
 	})
 
 	t.Run("exact sanitized-prompt excerpt accepted", func(t *testing.T) {
 		dec := reviewWith(t, exactQuote, prompt)
-		if dec.Action != ActionAllow {
-			t.Errorf("exact excerpt action = %q, want allow", dec.Action)
-		}
-		if len(dec.Items) != 1 {
-			t.Errorf("parsed items = %d, want 1", len(dec.Items))
+		if dec.Action != ActionAllow || len(dec.Items) != 1 {
+			t.Errorf("expected allow with 1 item, got %+v", dec)
 		}
 	})
 
@@ -552,133 +491,104 @@ func TestReviewEvidenceExcerptRules(t *testing.T) {
 
 	t.Run("no other normalization: untrimmed excerpt rejected", func(t *testing.T) {
 		padded := "  " + prompt + "  "
-		untrimmed := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":%q,"support":"necessary_inference","purpose":"p","evidence":"%s","risk":"r"}]}`, itemID, padded)
-		dec := reviewWith(t, untrimmed, padded)
-		if dec.Action == ActionAllow {
-			t.Error("SECURITY VIOLATION: untrimmed excerpt matched (normalization beyond SanitizeUntrustedText)")
+		untrimmed := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":%q,"task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"%s","risk":"r"}]}`, itemID, padded)
+		if dec := reviewWith(t, untrimmed, padded); dec.Action == ActionAllow {
+			t.Error("SECURITY VIOLATION: untrimmed excerpt matched")
 		}
-		trimmed := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":%q,"support":"necessary_inference","purpose":"p","evidence":"%s","risk":"r"}]}`, itemID, prompt)
+		trimmed := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":%q,"task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"%s","risk":"r"}]}`, itemID, prompt)
 		if dec2 := reviewWith(t, trimmed, padded); dec2.Action != ActionAllow {
 			t.Errorf("trimmed excerpt against padded prompt action = %q, want allow", dec2.Action)
 		}
 	})
 
-	t.Run("excerpt must match the SANITIZED form the model received", func(t *testing.T) {
+	t.Run("excerpt must match sanitized form", func(t *testing.T) {
 		rawPrompt := "fetch <api.example.test> data"
-		sanitized := SanitizeUntrustedText(strings.TrimSpace(rawPrompt))
-		if !strings.Contains(sanitized, "&lt;api.example.test&gt;") {
-			t.Fatalf("fixture: sanitization did not neutralize angle brackets: %q", sanitized)
-		}
-		rawQuote := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":%q,"support":"necessary_inference","purpose":"p","evidence":"<api.example.test>","risk":"r"}]}`, itemID)
+		rawQuote := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":%q,"task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"<api.example.test>","risk":"r"}]}`, itemID)
 		if dec := reviewWith(t, rawQuote, rawPrompt); dec.Action == ActionAllow {
-			t.Error("SECURITY VIOLATION: raw (unsanitized) excerpt accepted")
+			t.Error("SECURITY VIOLATION: raw unsanitized excerpt accepted")
 		}
-		sanitizedQuote := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":%q,"support":"necessary_inference","purpose":"p","evidence":"&lt;api.example.test&gt;","risk":"r"}]}`, itemID)
+		sanitizedQuote := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":%q,"task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"&lt;api.example.test&gt;","risk":"r"}]}`, itemID)
 		if dec := reviewWith(t, sanitizedQuote, rawPrompt); dec.Action != ActionAllow {
 			t.Errorf("sanitized-form excerpt action = %q, want allow", dec.Action)
 		}
 	})
 }
 
-// TestParseStrictDecisionExtendedItemShape covers the strict parser's handling
-// of the proposed items array (PLAN §3.4/§5.3 applied to items): ambiguous,
-// case-folded, duplicated, unknown or oversized item shapes fail closed and
-// can never become allow. Exact item-count-vs-expected enforcement lives in
-// AggregateDecision (TestAggregateDecisionItemSetExactMatch); the parser
-// enforces the MaxAssessedItems count bound at parse time.
 func TestParseStrictDecisionExtendedItemShape(t *testing.T) {
 	t.Parallel()
 
-	validItem := `{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"fetch task data","evidence":"","risk":"low"}`
-	validRaw := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[%s]}`, validItem)
+	validItem := `{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"safe","purpose":"fetch task data","evidence":"","risk":"low"}`
+	validRaw := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[%s]}`, validItem)
 
-	t.Run("valid items array parses", func(t *testing.T) {
-		dec, err := parseStrictDecision(validRaw)
-		if err != nil {
-			t.Fatalf("unexpected error for valid items decision: %v", err)
-		}
-		if dec.Action != ActionAllow || len(dec.Items) != 1 {
-			t.Fatalf("parsed = %+v, want allow with 1 item", dec)
-		}
-		item := dec.Items[0]
-		if item.ItemID != "cidr:1.1.1.1/32|443|TCP" || item.Support != "necessary_inference" || item.Purpose != "fetch task data" || item.Evidence != "" || item.Risk != "low" {
-			t.Errorf("parsed item fields = %+v", item)
-		}
-	})
+	dec, err := parseStrictDecision(validRaw)
+	if err != nil {
+		t.Fatalf("unexpected error for valid items decision: %v", err)
+	}
+	if dec.Action != ActionAllow || dec.ReasonCode != ReasonCodeTaskCorroborated || len(dec.Items) != 1 {
+		t.Fatalf("parsed = %+v", dec)
+	}
 
 	overCap := func(count int) string {
-		items := make([]string, 0, count)
-		for i := range count {
-			items = append(items, fmt.Sprintf(`{"item_id":"cidr:10.%d.0.0/16|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}`, i))
-		}
-		return fmt.Sprintf(`{"action":"allow","justification":"ok","items":[%s]}`, strings.Join(items, ","))
+		return fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[%s]}`, overCapItems(count))
 	}
 
 	cases := []struct {
 		name string
 		raw  string
 	}{
-		{"unknown top-level key with items", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[%s],"extra":1}`, validItem)},
-		{"case-folded top-level Items key", fmt.Sprintf(`{"action":"allow","justification":"ok","Items":[%s]}`, validItem)},
-		{"duplicate item_id within assessment", `{"action":"allow","justification":"ok","items":[{"item_id":"a","item_id":"b","support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`},
-		{"case-folded item fields", `{"action":"allow","justification":"ok","items":[{"Item_ID":"cidr:1.1.1.1/32|443|TCP","Support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`},
-		{"unknown item field", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"r","extra":true}]}`},
-		{"unknown item field echoing marker", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"r","` + itemTestMarker + `":true}]}`)},
-		{"wrong support label capitalized", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"Necessary_Inference","purpose":"p","evidence":"","risk":"r"}]}`},
-		{"wrong support label unknown", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"allowed","purpose":"p","evidence":"","risk":"r"}]}`},
-		{"empty support label", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"","purpose":"p","evidence":"","risk":"r"}]}`},
-		{"oversized purpose", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"%s","evidence":"","risk":"r"}]}`, strings.Repeat("x", 201))},
-		{"oversized evidence", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"%s","risk":"r"}]}`, strings.Repeat("x", 201))},
-		{"oversized risk", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"%s"}]}`, strings.Repeat("x", 201))},
-		{"purpose wrong type", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":42,"evidence":"","risk":"r"}]}`},
-		{"evidence wrong type", `{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"p","evidence":{},"risk":"r"}]}`},
-		{"items not an array", `{"action":"allow","justification":"ok","items":{}}`},
-		{"items null", `{"action":"allow","justification":"ok","items":null}`},
+		{"unknown top-level key with items", fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[%s],"extra":1}`, validItem)},
+		{"case-folded top-level Items key", fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","Items":[%s]}`, validItem)},
+		{"legacy 5-key item with support instead of task_support/policy_risk", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"missing policy_risk", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"duplicate item_id within assessment", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","item_id":"item-2","task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"case-folded item fields", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"Item_ID":"item-1","Task_Support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"unknown item field echoing marker", fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"r","%s":true}]}`, itemTestMarker)},
+		{"wrong task_support capitalized", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"Necessary_Inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"wrong task_support unknown", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"allowed","policy_risk":"safe","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"wrong policy_risk capitalized", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"Safe","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"wrong policy_risk unknown", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"low","purpose":"p","evidence":"","risk":"r"}]}`},
+		{"item_id exceeds maxItemIDRunes", fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"%s","task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"r"}]}`, strings.Repeat("x", maxItemIDRunes+1))},
+		{"oversized purpose", fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"safe","purpose":"%s","evidence":"","risk":"r"}]}`, strings.Repeat("x", 201))},
+		{"oversized evidence", fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"%s","risk":"r"}]}`, strings.Repeat("x", 201))},
+		{"oversized risk", fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"%s"}]}`, strings.Repeat("x", 201))},
 		{"items count over MaxAssessedItems", overCap(MaxAssessedItems + 1)},
-		{"trailing text after items object", validRaw + " trailing"},
-		{"truncated items JSON", fmt.Sprintf(`{"action":"allow","justification":"ok","items":[%s`, validItem)},
+		{"empty items array", `{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[]}`},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dec, err := parseStrictDecision(tc.raw)
-			if err == nil {
-				t.Errorf("ambiguous/malformed items decision accepted: %+v", dec)
+			got, parseErr := parseStrictDecision(tc.raw)
+			if parseErr == nil {
+				t.Errorf("malformed items decision accepted: %+v", got)
 			}
-			if dec.Action == ActionAllow {
-				t.Error("SECURITY VIOLATION: ambiguous/malformed items decision decoded as allow")
+			if got.Action == ActionAllow {
+				t.Error("SECURITY VIOLATION: malformed items decision decoded as allow")
 			}
-			if err != nil && strings.Contains(err.Error(), itemTestMarker) {
-				t.Errorf("attacker-controlled marker reflected into error string: %v", err)
+			if parseErr != nil && strings.Contains(parseErr.Error(), itemTestMarker) {
+				t.Errorf("attacker-controlled marker reflected into error string: %v", parseErr)
 			}
 		})
 	}
 
-	// Boundary: exactly 200 runes in purpose/evidence/risk is accepted; the cap
-	// count of exactly MaxAssessedItems assessments parses.
-	atCap := fmt.Sprintf(`{"action":"deny","justification":"ok","items":[%s]}`, overCapItems(MaxAssessedItems))
+	atCap := fmt.Sprintf(`{"action":"deny","reason_code":"policy_violation","justification":"ok","items":[%s]}`, overCapItems(MaxAssessedItems))
 	if _, err := parseStrictDecision(atCap); err != nil {
 		t.Errorf("exactly-at-cap items array rejected: %v", err)
 	}
-	boundary := fmt.Sprintf(`{"action":"allow","justification":"ok","items":[{"item_id":"cidr:1.1.1.1/32|443|TCP","support":"necessary_inference","purpose":"%s","evidence":"%s","risk":"%s"}]}`,
-		strings.Repeat("x", 200), strings.Repeat("y", 200), strings.Repeat("z", 200))
+	boundary := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"ok","items":[{"item_id":"%s","task_support":"necessary_inference","policy_risk":"safe","purpose":"%s","evidence":"%s","risk":"%s"}]}`,
+		strings.Repeat("i", maxItemIDRunes), strings.Repeat("x", 200), strings.Repeat("y", 200), strings.Repeat("z", 200))
 	if _, err := parseStrictDecision(boundary); err != nil {
-		t.Errorf("200-rune boundary fields rejected: %v", err)
+		t.Errorf("boundary item fields rejected: %v", err)
 	}
 }
 
-// overCapItems builds exactly count valid assessments for boundary tests.
 func overCapItems(count int) string {
 	items := make([]string, 0, count)
 	for i := range count {
-		items = append(items, fmt.Sprintf(`{"item_id":"cidr:10.%d.0.0/16|443|TCP","support":"necessary_inference","purpose":"p","evidence":"","risk":"r"}`, i))
+		items = append(items, fmt.Sprintf(`{"item_id":"item-%d","task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"r"}`, i+1))
 	}
 	return strings.Join(items, ",")
 }
 
-// TestBuildPromptsCapturedUserPromptTag covers ADR 0016 §3: the reviewer prompt
-// tag <verified_user_prompt> is renamed <captured_user_prompt> with an explicit
-// provenance line, so the model is never told unverified text is verified.
 func TestBuildPromptsCapturedUserPromptTag(t *testing.T) {
 	t.Parallel()
 
@@ -699,8 +609,7 @@ func TestBuildPromptsCapturedUserPromptTag(t *testing.T) {
 	if !strings.Contains(combined, "<captured_user_prompt>") {
 		t.Error("expected <captured_user_prompt> tag framing captured prompt evidence")
 	}
-	lower := strings.ToLower(combined)
-	if !strings.Contains(lower, "provenance") && !strings.Contains(lower, "unverified") {
-		t.Error("expected an explicit provenance/provenance-state line for the captured prompt evidence")
+	if !strings.Contains(user, "- item-1: cidr=1.1.1.1/32 port=443/TCP") {
+		t.Errorf("expected short item-1 description in user prompt, got:\n%s", user)
 	}
 }

@@ -1,16 +1,10 @@
 package llm
 
-// PLAN.md Section 3.4 (Stage B) — strict LLM decision parser contract tests.
-// Internal test file: parseStrictDecision is unexported. These tests compile
-// against the CURRENT parser. Cases marked [INTENDED-FAILURE] encode strictness
-// the current encoding/json.Decoder boundary lacks (duplicate exact keys,
-// case-folded keys, invalid UTF-8 / unpaired surrogates); they MUST fail until
-// Phase P2 replaces the parser. [REGRESSION] cases pass today and must keep
-// passing. Security invariant under test: no malformed, ambiguous, or partially
-// decoded response can ever become allow, and attacker-controlled field names/
-// values are never reflected into returned errors.
+// Strict LLM decision parser contract tests (ADR 0009, ADR 0017).
+// Mandatory 4-key wire contract: {action, reason_code, justification, items}.
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -18,119 +12,153 @@ import (
 
 const decisionMarkerPrompt = "SYNTHETIC_DECISION_MARKER_DO_NOT_REFLECT_5150"
 
-// TestParseStrictDecisionAcceptsValidDecisions — [REGRESSION]: valid allow,
-// deny and ask-human objects are accepted with trimmed justification.
+const validParserItemJSON = `[{"item_id":"item-1","task_support":"necessary_inference","policy_risk":"safe","purpose":"p","evidence":"","risk":"r"}]`
+
 func TestParseStrictDecisionAcceptsValidDecisions(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name, raw string
-		want      Action
+		name           string
+		raw            string
+		want           Action
+		wantReasonCode ReasonCode
 	}{
-		{name: "allow", raw: `{"action":"allow","justification":"Matches user request."}`, want: ActionAllow},
-		{name: "deny", raw: `{"action":"deny","justification":"Unrelated destination."}`, want: ActionDeny},
-		{name: "ask-human", raw: `{"action":"ask-human","justification":"Ambiguous intent."}`, want: ActionAskHuman},
-		{name: "justification trimmed", raw: `{"action":"allow","justification":"  padded reason  "}`, want: ActionAllow},
-		{name: "key order reversed", raw: `{"justification":"reason","action":"deny"}`, want: ActionDeny},
-		{name: "valid surrogate pair in justification", raw: `{"action":"deny","justification":"emoji \ud83d\ude00 reason"}`, want: ActionDeny},
+		{
+			name:           "allow",
+			raw:            fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"Matches user request.","items":%s}`, validParserItemJSON),
+			want:           ActionAllow,
+			wantReasonCode: ReasonCodeTaskCorroborated,
+		},
+		{
+			name:           "deny",
+			raw:            fmt.Sprintf(`{"action":"deny","reason_code":"unsupported_destination","justification":"Unrelated destination.","items":%s}`, validParserItemJSON),
+			want:           ActionDeny,
+			wantReasonCode: ReasonCodeUnsupportedDestination,
+		},
+		{
+			name:           "ask-human",
+			raw:            fmt.Sprintf(`{"action":"ask-human","reason_code":"ambiguous_task_or_evidence","justification":"Ambiguous intent.","items":%s}`, validParserItemJSON),
+			want:           ActionAskHuman,
+			wantReasonCode: ReasonCodeAmbiguousTaskOrEvidence,
+		},
+		{
+			name:           "justification trimmed",
+			raw:            fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"  padded reason  ","items":%s}`, validParserItemJSON),
+			want:           ActionAllow,
+			wantReasonCode: ReasonCodeTaskCorroborated,
+		},
+		{
+			name:           "key order reversed",
+			raw:            fmt.Sprintf(`{"items":%s,"justification":"reason","reason_code":"policy_violation","action":"deny"}`, validParserItemJSON),
+			want:           ActionDeny,
+			wantReasonCode: ReasonCodePolicyViolation,
+		},
+		{
+			name:           "valid surrogate pair in justification",
+			raw:            fmt.Sprintf(`{"action":"deny","reason_code":"policy_violation","justification":"emoji \ud83d\ude00 reason","items":%s}`, validParserItemJSON),
+			want:           ActionDeny,
+			wantReasonCode: ReasonCodePolicyViolation,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dec, err := parseStrictDecision(tc.raw)
 			if err != nil {
-				t.Errorf("[REGRESSION] unexpected error for valid decision: %v", err)
+				t.Errorf("unexpected error for valid decision: %v", err)
 				return
 			}
 			if dec.Action != tc.want {
-				t.Errorf("[REGRESSION] Action = %q, want %q", dec.Action, tc.want)
+				t.Errorf("Action = %q, want %q", dec.Action, tc.want)
+			}
+			if dec.ReasonCode != tc.wantReasonCode {
+				t.Errorf("ReasonCode = %q, want %q", dec.ReasonCode, tc.wantReasonCode)
 			}
 			if dec.Fallback {
-				t.Errorf("[REGRESSION] valid decision marked Fallback")
+				t.Errorf("valid decision marked Fallback")
 			}
 			if strings.TrimSpace(dec.Justification) == "" {
-				t.Errorf("[REGRESSION] empty justification on valid decision")
+				t.Errorf("empty justification on valid decision")
+			}
+			if len(dec.Items) != 1 {
+				t.Errorf("Items len = %d, want 1", len(dec.Items))
 			}
 		})
 	}
 }
 
-// TestParseStrictDecisionRejectsAmbiguousAndMalformed — table of inputs that
-// MUST be rejected. Each case asserts (a) an error is returned and (b) the
-// returned Decision is the zero value, so no partially decoded decision — and
-// in particular never allow — can leak out.
 func TestParseStrictDecisionRejectsAmbiguousAndMalformed(t *testing.T) {
 	t.Parallel()
 
-	// A real invalid UTF-8 byte (0xff) inside a JSON string literal; encoding/json
-	// may silently substitute U+FFFD instead of rejecting.
-	invalidUTF8Raw := "{\"action\":\"allow\",\"justification\":\"bad \xff byte\"}"
+	invalidUTF8Raw := fmt.Sprintf("{\"action\":\"allow\",\"reason_code\":\"task_corroborated\",\"justification\":\"bad \xff byte\",\"items\":%s}", validParserItemJSON)
 
 	cases := []struct {
-		name            string
-		raw             string
-		intendedFailure bool // true => expected to FAIL against the current parser
+		name string
+		raw  string
 	}{
 		{name: "empty payload", raw: ""},
 		{name: "whitespace only", raw: "   \t "},
 
-		// Duplicate exact keys: encoding/json accepts last-wins ambiguity.
-		{name: "duplicate action keys deny then allow", raw: `{"action":"deny","action":"allow","justification":"j"}`, intendedFailure: true},
-		{name: "duplicate action keys allow then deny", raw: `{"action":"allow","action":"deny","justification":"j"}`, intendedFailure: true},
-		{name: "duplicate justification keys", raw: `{"action":"allow","justification":"first","justification":"second"}`, intendedFailure: true},
-		{name: "duplicate mixed-case action keys", raw: `{"action":"deny","Action":"allow","justification":"j"}`, intendedFailure: true},
+		// Legacy 2-key / 3-key shapes rejected fail closed (ADR 0017 C1).
+		{name: "legacy two-key missing reason_code and items", raw: `{"action":"allow","justification":"j"}`},
+		{name: "missing items", raw: `{"action":"allow","reason_code":"task_corroborated","justification":"j"}`},
+		{name: "missing reason_code", raw: fmt.Sprintf(`{"action":"allow","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "empty items array", raw: `{"action":"allow","reason_code":"task_corroborated","justification":"j","items":[]}`},
+		{name: "null items", raw: `{"action":"allow","reason_code":"task_corroborated","justification":"j","items":null}`},
 
-		// Case-folded keys: encoding/json folds onto the struct field.
-		{name: "capitalized Action key", raw: `{"Action":"allow","justification":"j"}`, intendedFailure: true},
-		{name: "uppercase ACTION key", raw: `{"ACTION":"allow","justification":"j"}`, intendedFailure: true},
-		{name: "capitalized Justification key", raw: `{"action":"allow","Justification":"j"}`, intendedFailure: true},
-		{name: "uppercase JUSTIFICATION key", raw: `{"action":"allow","JUSTIFICATION":"j"}`, intendedFailure: true},
+		// Duplicate keys.
+		{name: "duplicate action keys deny then allow", raw: fmt.Sprintf(`{"action":"deny","action":"allow","reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "duplicate action keys allow then deny", raw: fmt.Sprintf(`{"action":"allow","action":"deny","reason_code":"policy_violation","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "duplicate justification keys", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"first","justification":"second","items":%s}`, validParserItemJSON)},
+		{name: "duplicate mixed-case action keys", raw: fmt.Sprintf(`{"action":"deny","Action":"allow","reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
+
+		// Case-folded keys.
+		{name: "capitalized Action key", raw: fmt.Sprintf(`{"Action":"allow","reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "uppercase ACTION key", raw: fmt.Sprintf(`{"ACTION":"allow","reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "capitalized Justification key", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","Justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "uppercase JUSTIFICATION key", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","JUSTIFICATION":"j","items":%s}`, validParserItemJSON)},
+		{name: "capitalized Reason_Code key", raw: fmt.Sprintf(`{"action":"allow","Reason_Code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
 
 		// Unknown / missing / wrong-shaped fields.
-		{name: "unknown field", raw: `{"action":"allow","justification":"j","extra":true}`},
-		{name: "unknown field echoing marker", raw: `{"action":"allow","justification":"j","` + decisionMarkerPrompt + `":true}`},
-		{name: "missing justification", raw: `{"action":"allow"}`},
-		{name: "missing action", raw: `{"justification":"j"}`},
-		{name: "null action", raw: `{"action":null,"justification":"j"}`},
-		{name: "null justification", raw: `{"action":"allow","justification":null}`},
-		{name: "action wrong type", raw: `{"action":42,"justification":"j"}`},
-		{name: "justification wrong type", raw: `{"action":"allow","justification":{}}`},
-		{name: "empty justification string", raw: `{"action":"allow","justification":""}`},
-		{name: "whitespace-only justification", raw: `{"action":"allow","justification":"   "}`},
+		{name: "unknown field", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"j","items":%s,"extra":true}`, validParserItemJSON)},
+		{name: "unknown field echoing marker", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"j","items":%s,"`+decisionMarkerPrompt+`":true}`, validParserItemJSON)},
+		{name: "missing justification", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","items":%s}`, validParserItemJSON)},
+		{name: "missing action", raw: fmt.Sprintf(`{"reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "null action", raw: fmt.Sprintf(`{"action":null,"reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "null justification", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":null,"items":%s}`, validParserItemJSON)},
+		{name: "action wrong type", raw: fmt.Sprintf(`{"action":42,"reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "reason_code wrong type", raw: fmt.Sprintf(`{"action":"allow","reason_code":42,"justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "justification wrong type", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":{},"items":%s}`, validParserItemJSON)},
+		{name: "empty justification string", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"","items":%s}`, validParserItemJSON)},
+		{name: "whitespace-only justification", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"   ","items":%s}`, validParserItemJSON)},
 
 		// Structural violations.
-		{name: "two top-level objects", raw: `{"action":"allow","justification":"j"} {"action":"deny","justification":"k"}`},
-		{name: "trailing garbage token", raw: `{"action":"allow","justification":"j"} trailing`},
+		{name: "two top-level objects", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"j","items":%s} {"action":"deny","reason_code":"policy_violation","justification":"k","items":%s}`, validParserItemJSON, validParserItemJSON)},
+		{name: "trailing garbage token", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"j","items":%s} trailing`, validParserItemJSON)},
 		{name: "truncated JSON", raw: `{"action":"allow","just`},
 		{name: "top-level array", raw: `[{"action":"allow","justification":"j"}]`},
 		{name: "top-level string", raw: `"allow"`},
 		{name: "top-level number", raw: `42`},
 		{name: "top-level null", raw: `null`},
 
-		// Invalid Unicode: encoding/json silently substitutes U+FFFD instead of
-		// rejecting, so ambiguous byte sequences decode into "valid" strings.
-		{name: "invalid UTF-8 bytes in justification", raw: invalidUTF8Raw, intendedFailure: true},
-		{name: "unpaired high surrogate escape", raw: `{"action":"allow","justification":"\ud800"}`, intendedFailure: true},
-		{name: "unpaired low surrogate escape", raw: `{"action":"allow","justification":"\udc00"}`, intendedFailure: true},
+		// Invalid Unicode.
+		{name: "invalid UTF-8 bytes in justification", raw: invalidUTF8Raw},
+		{name: "unpaired high surrogate escape", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"\ud800","items":%s}`, validParserItemJSON)},
+		{name: "unpaired low surrogate escape", raw: fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"\udc00","items":%s}`, validParserItemJSON)},
 
-		// Invalid action values (must never reflect the attacker-controlled value).
-		{name: "invalid action is marker prompt", raw: `{"action":"` + decisionMarkerPrompt + `","justification":"j"}`},
-		{name: "empty action", raw: `{"action":"","justification":"j"}`},
-		{name: "case-variant allow action", raw: `{"action":"Allow","justification":"j"}`},
+		// Invalid action / reason_code values (must never reflect attacker value).
+		{name: "invalid action is marker prompt", raw: fmt.Sprintf(`{"action":"%s","reason_code":"policy_violation","justification":"j","items":%s}`, decisionMarkerPrompt, validParserItemJSON)},
+		{name: "invalid reason_code is marker prompt", raw: fmt.Sprintf(`{"action":"deny","reason_code":"%s","justification":"j","items":%s}`, decisionMarkerPrompt, validParserItemJSON)},
+		{name: "empty action", raw: fmt.Sprintf(`{"action":"","reason_code":"policy_violation","justification":"j","items":%s}`, validParserItemJSON)},
+		{name: "case-variant allow action", raw: fmt.Sprintf(`{"action":"Allow","reason_code":"task_corroborated","justification":"j","items":%s}`, validParserItemJSON)},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dec, err := parseStrictDecision(tc.raw)
 			if err == nil {
-				if tc.intendedFailure {
-					t.Errorf("[INTENDED-FAILURE] ambiguous/malformed decision accepted: %+v", dec)
-				} else {
-					t.Errorf("malformed decision accepted without error: %+v", dec)
-				}
+				t.Errorf("malformed decision accepted without error: %+v", dec)
 			}
-			// SECURITY: even when rejection is expected to be missing today, a
-			// zero Decision is the only safe parse outcome; allow must never leak.
 			if dec.Action == ActionAllow {
 				t.Errorf("SECURITY VIOLATION: ambiguous/malformed decision decoded as allow")
 			}
@@ -144,66 +172,58 @@ func TestParseStrictDecisionRejectsAmbiguousAndMalformed(t *testing.T) {
 	}
 }
 
-// TestParseStrictDecisionBounded — excessive nesting and oversized structured
-// output must be handled within bounded memory/time. [REGRESSION] for the
-// current policy: wrong-typed deep values are rejected, oversized
-// justifications are bounded (sanitized/truncated to <= 2000 runes) rather
-// than reflected or buffered without limit.
 func TestParseStrictDecisionBounded(t *testing.T) {
 	t.Parallel()
 
 	t.Run("excessive nesting rejected without panic or hang", func(t *testing.T) {
 		deep := strings.Repeat("[", 10000) + "1" + strings.Repeat("]", 10000)
-		raw := `{"action":"allow","justification":` + deep + `}`
+		raw := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":%s,"items":%s}`, deep, validParserItemJSON)
 		start := time.Now()
 		dec, err := parseStrictDecision(raw)
 		if elapsed := time.Since(start); elapsed > 10*time.Second {
 			t.Fatalf("deeply nested payload took %v (unbounded)", elapsed)
 		}
 		if err == nil {
-			t.Errorf("[REGRESSION] deeply nested wrong-typed value accepted: %+v", dec)
+			t.Errorf("deeply nested wrong-typed value accepted: %+v", dec)
 		}
 		if dec.Action == ActionAllow {
 			t.Errorf("SECURITY VIOLATION: nested payload decoded as allow")
 		}
 	})
 
-	t.Run("oversized justification bounded", func(t *testing.T) {
-		huge := strings.Repeat("x", 5<<20) // 5 MiB, beyond any sane response cap
-		raw := `{"action":"deny","justification":"` + huge + `"}`
+	t.Run("oversized justification bounded or rejected", func(t *testing.T) {
+		huge := strings.Repeat("x", 5<<20)
+		raw := fmt.Sprintf(`{"action":"deny","reason_code":"policy_violation","justification":"%s","items":%s}`, huge, validParserItemJSON)
 		start := time.Now()
 		dec, err := parseStrictDecision(raw)
 		if elapsed := time.Since(start); elapsed > 10*time.Second {
 			t.Fatalf("oversized payload took %v (unbounded)", elapsed)
 		}
 		if err != nil {
-			// Rejection is also acceptable; bounding is the requirement.
 			return
 		}
 		if got := len([]rune(dec.Justification)); got > 2000 {
-			t.Errorf("[REGRESSION] oversized justification not bounded: %d runes, want <= 2000", got)
+			t.Errorf("oversized justification not bounded: %d runes, want <= 2000", got)
 		}
 		if dec.Action != ActionDeny {
-			t.Errorf("[REGRESSION] action changed on oversized justification: %q", dec.Action)
+			t.Errorf("action changed on oversized justification: %q", dec.Action)
 		}
 	})
 }
 
-// TestParseStrictDecisionJustificationSanitization — [REGRESSION]: control and
-// Cf characters are stripped and the result stays within the 2000-rune bound.
 func TestParseStrictDecisionJustificationSanitization(t *testing.T) {
 	t.Parallel()
 
 	long := strings.Repeat("y", 2500) + "\u202E" + strings.Repeat("z", 100)
-	raw := `{"action":"allow","justification":"` + long + `"}`
+	raw := fmt.Sprintf(`{"action":"allow","reason_code":"task_corroborated","justification":"%s","items":%s}`, long, validParserItemJSON)
 	dec, err := parseStrictDecision(raw)
 	if err != nil {
-		t.Fatalf("[REGRESSION] unexpected error: %v", err)
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := len([]rune(dec.Justification)); got != 2000 {
-		t.Errorf("[REGRESSION] justification runes = %d, want 2000 (bounded)", got)
+		t.Errorf("justification runes = %d, want 2000 (bounded)", got)
 	}
 	if strings.Contains(dec.Justification, "\u202E") {
-		t.Errorf("[REGRESSION] bidi override survived sanitization")
+		t.Errorf("bidi override survived sanitization")
 	}
 }

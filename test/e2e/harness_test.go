@@ -1157,22 +1157,67 @@ func newE2EMockLLM(t *testing.T, apiKey string) *e2eMockLLM {
 			return
 		}
 
-		decisionJSON, _ := json.Marshal(map[string]string{
-			"action":        string(action),
-			"justification": reason,
-		})
-
+		var userInput string
 		switch r.URL.Path {
 		case "/v1/chat/completions":
 			if msgs, ok := reqMap["messages"].([]any); ok && len(msgs) >= 2 {
 				if userMsg, ok := msgs[1].(map[string]any); ok {
-					if content, ok := userMsg["content"].(string); ok {
-						m.mu.Lock()
-						m.lastUserInput = content
-						m.mu.Unlock()
+					userInput, _ = userMsg["content"].(string)
+				}
+			}
+		case "/v1/responses":
+			if inp, ok := reqMap["input"].([]any); ok && len(inp) >= 1 {
+				if first, ok := inp[0].(map[string]any); ok {
+					if content, ok := first["content"].([]any); ok && len(content) >= 1 {
+						if part, ok := content[0].(map[string]any); ok {
+							userInput, _ = part["text"].(string)
+						}
 					}
 				}
 			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+
+		m.mu.Lock()
+		m.lastUserInput = userInput
+		m.mu.Unlock()
+
+		itemIDs := extractExpectedItemIDs(userInput)
+		reasonCode := llm.ReasonCodeTaskCorroborated
+		taskSupport := llm.TaskSupportNecessaryInference
+		policyRisk := llm.PolicyRiskSafe
+		switch action {
+		case llm.ActionDeny:
+			reasonCode = llm.ReasonCodePolicyViolation
+			taskSupport = llm.TaskSupportUnsupported
+			policyRisk = llm.PolicyRiskProhibited
+		case llm.ActionAskHuman:
+			reasonCode = llm.ReasonCodeAmbiguousTaskOrEvidence
+			taskSupport = llm.TaskSupportUncertain
+			policyRisk = llm.PolicyRiskUncertain
+		}
+		items := make([]map[string]string, 0, len(itemIDs))
+		for _, id := range itemIDs {
+			items = append(items, map[string]string{
+				"item_id":      id,
+				"task_support": taskSupport,
+				"policy_risk":  policyRisk,
+				"purpose":      "e2e mock assessment",
+				"evidence":     "",
+				"risk":         "e2e mock risk",
+			})
+		}
+		decisionJSON, _ := json.Marshal(map[string]any{
+			"action":        string(action),
+			"reason_code":   string(reasonCode),
+			"justification": reason,
+			"items":         items,
+		})
+
+		switch r.URL.Path {
+		case "/v1/chat/completions":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{
@@ -1187,19 +1232,6 @@ func newE2EMockLLM(t *testing.T, apiKey string) *e2eMockLLM {
 			})
 
 		case "/v1/responses":
-			if inp, ok := reqMap["input"].([]any); ok && len(inp) >= 1 {
-				if first, ok := inp[0].(map[string]any); ok {
-					if content, ok := first["content"].([]any); ok && len(content) >= 1 {
-						if part, ok := content[0].(map[string]any); ok {
-							if txt, ok := part["text"].(string); ok {
-								m.mu.Lock()
-								m.lastUserInput = txt
-								m.mu.Unlock()
-							}
-						}
-					}
-				}
-			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "completed",
@@ -1216,13 +1248,35 @@ func newE2EMockLLM(t *testing.T, apiKey string) *e2eMockLLM {
 					},
 				},
 			})
-
-		default:
-			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(m.server.Close)
 	return m
+}
+
+func extractExpectedItemIDs(userInput string) []string {
+	const openTag = "<expected_permission_items>"
+	const closeTag = "</expected_permission_items>"
+	_, rest, ok := strings.Cut(userInput, openTag)
+	if !ok {
+		return nil
+	}
+	block, _, ok := strings.Cut(rest, closeTag)
+	if !ok {
+		return nil
+	}
+	var ids []string
+	for line := range strings.SplitSeq(block, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- item-") {
+			continue
+		}
+		id, _, ok := strings.Cut(strings.TrimPrefix(trimmed, "- "), ":")
+		if ok && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (m *e2eMockLLM) BaseURL() string {

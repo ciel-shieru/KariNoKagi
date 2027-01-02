@@ -1,12 +1,7 @@
 package llm_test
 
-// PLAN.md Section 3.3 (Stage B) — Reviewer trust-label and intent-versus-
-// authority contract tests for BuildPrompts. These tests compile against the
-// CURRENT API. Cases marked [INTENDED-FAILURE] encode required prompt-trust
-// semantics missing today (they MUST fail until Phase P2 rewrites the
-// evidence framing). [REGRESSION] cases pass today and must keep passing.
-// Per PLAN 3.3 these tests assert required semantics and exact security-
-// critical distinctions, never byte-for-byte prompt content.
+// Reviewer trust-label, intent-versus-authority, and agent-justification
+// quarantine contract tests for BuildPrompts (ADR 0016 §3, ADR 0017).
 
 import (
 	"strings"
@@ -32,8 +27,6 @@ func newTrustTestReviewer(t *testing.T) *llm.Reviewer {
 	return rev
 }
 
-// containsPermissionWord reports whether s contains any of the given words as
-// whole words (case-insensitive), so "important" never matches "port".
 func containsPermissionWord(s string, words ...string) bool {
 	lower := strings.ToLower(s)
 	var word strings.Builder
@@ -62,11 +55,6 @@ func containsPermissionWord(s string, words ...string) bool {
 	return flush()
 }
 
-// TestBuildPromptsCallerIdentityVersusAgentProposedPermissions covers PLAN 3.3
-// item 1: server-verified caller identity MUST be described separately from
-// agent-proposed destinations, ports, selectors, duration and justification;
-// <request_metadata> MUST NOT claim destinations/ports are server-verified.
-// [INTENDED-FAILURE] today.
 func TestBuildPromptsCallerIdentityVersusAgentProposedPermissions(t *testing.T) {
 	t.Parallel()
 	rev := newTrustTestReviewer(t)
@@ -76,37 +64,28 @@ func TestBuildPromptsCallerIdentityVersusAgentProposedPermissions(t *testing.T) 
 		UserPrompt: trustPromptMarker,
 	})
 
-	// (a) No prompt line may conflate "server-verified" with destinations/ports.
 	for _, line := range strings.Split(sys, "\n") {
 		if strings.Contains(strings.ToLower(line), "server-verified") &&
 			containsPermissionWord(line, "destination", "destinations", "port", "ports") {
-			t.Errorf("[INTENDED-FAILURE] misleading verification claim conflates server-verified metadata with destinations/ports: %q", line)
+			t.Errorf("misleading verification claim conflates server-verified metadata with destinations/ports: %q", line)
 		}
 	}
 
-	// (b) Verified caller identity must be described (separately from request data).
 	if !strings.Contains(strings.ToLower(sys), "caller") {
-		t.Errorf("[INTENDED-FAILURE] system prompt never describes the server-verified caller identity")
+		t.Errorf("system prompt never describes the server-verified caller identity")
 	}
 
-	// (c) Requested permissions must be framed as agent-proposed, not verified.
 	lower := strings.ToLower(sys)
 	if !strings.Contains(lower, "agent-proposed") && !strings.Contains(lower, "proposed by the agent") {
-		t.Errorf("[INTENDED-FAILURE] system prompt never frames destinations/ports/justification as agent-proposed")
+		t.Errorf("system prompt never frames destinations/ports as agent-proposed")
 	}
 
-	// Sanity: the untrusted justification content is still conveyed (framing fix
-	// must not drop evidence).
-	if !strings.Contains(user, trustJustifMarker) {
-		t.Errorf("[REGRESSION] agent justification evidence missing from user message")
+	// ADR 0017 Rec #1: NAR.Spec.Justification is strictly quarantined from LLM prompts.
+	if strings.Contains(sys, trustJustifMarker) || strings.Contains(user, trustJustifMarker) {
+		t.Errorf("SECURITY VIOLATION: agent justification leaked into LLM prompt")
 	}
 }
 
-// TestBuildPromptsPromptEvidenceProvenance covers PLAN 3.3 item 2: captured
-// prompt evidence must carry its actual provenance state; the model MUST NOT
-// be told unverified text is verified. [INTENDED-FAILURE] today: the current
-// framing presents captured text exclusively as <verified_user_prompt> with
-// no provenance qualifier.
 func TestBuildPromptsPromptEvidenceProvenance(t *testing.T) {
 	t.Parallel()
 	rev := newTrustTestReviewer(t)
@@ -121,18 +100,18 @@ func TestBuildPromptsPromptEvidenceProvenance(t *testing.T) {
 		strings.Contains(combined, "provenance") ||
 		strings.Contains(combined, "not authenticated")
 	if !hasProvenance {
-		t.Errorf("[INTENDED-FAILURE] captured prompt evidence carries no explicit provenance/trust state; prompts present it without qualification")
+		t.Errorf("captured prompt evidence carries no explicit provenance/trust state")
 	}
 
-	// Sanity: the evidence text itself is conveyed when present.
 	if !strings.Contains(user, trustPromptMarker) {
-		t.Errorf("[REGRESSION] user prompt evidence missing from user message")
+		t.Errorf("user prompt evidence missing from user message")
 	}
 }
 
-// TestBuildPromptsJustificationExplicitlyUntrusted covers PLAN 3.3 item 3.
-// [REGRESSION] — current rule 3 already satisfies this; it must not regress.
-func TestBuildPromptsJustificationExplicitlyUntrusted(t *testing.T) {
+// TestBuildPromptsJustificationQuarantined pins ADR 0017 Rec #1: neither the
+// system prompt nor the user message includes <untrusted_agent_justification>
+// or NAR.Spec.Justification.
+func TestBuildPromptsJustificationQuarantined(t *testing.T) {
 	t.Parallel()
 	rev := newTrustTestReviewer(t)
 
@@ -141,66 +120,56 @@ func TestBuildPromptsJustificationExplicitlyUntrusted(t *testing.T) {
 		UserPrompt: trustPromptMarker,
 	})
 
-	lower := strings.ToLower(sys)
-	if !strings.Contains(sys, "<untrusted_agent_justification>") {
-		t.Errorf("[REGRESSION] system prompt missing <untrusted_agent_justification> delimiter reference")
+	if strings.Contains(sys, "untrusted_agent_justification") || strings.Contains(user, "untrusted_agent_justification") {
+		t.Errorf("SECURITY VIOLATION: <untrusted_agent_justification> delimiter still present in LLM prompts")
 	}
-	if !strings.Contains(lower, "untrusted") {
-		t.Errorf("[REGRESSION] system prompt never labels data untrusted")
+	if strings.Contains(sys, trustJustifMarker) || strings.Contains(user, trustJustifMarker) {
+		t.Errorf("SECURITY VIOLATION: Spec.Justification leaked into LLM prompts")
 	}
-	if !strings.Contains(lower, "attacker") {
-		t.Errorf("[REGRESSION] system prompt does not describe justification as attacker-controlled")
+	if strings.Contains(strings.ToLower(sys), "and justification") {
+		t.Errorf("system prompt evidence category (b) still mentions justification")
 	}
-	if !strings.Contains(user, "<untrusted_agent_justification>") || !strings.Contains(user, "</untrusted_agent_justification>") {
-		t.Errorf("[REGRESSION] user message missing untrusted justification delimiter pair")
+	if !strings.Contains(strings.ToLower(sys), "untrusted") {
+		t.Errorf("system prompt never labels data untrusted")
 	}
 }
 
-// TestBuildPromptsOperatorPostureSeparation covers PLAN 3.3 item 4: operator
-// posture is clearly separated from all request evidence and request text
-// cannot override it. Mostly [REGRESSION] (current framing satisfies it); the
-// malicious-override scenario pins the separation behaviourally.
 func TestBuildPromptsOperatorPostureSeparation(t *testing.T) {
 	t.Parallel()
 	rev := newTrustTestReviewer(t)
 
 	sys, user := rev.BuildPrompts(llm.ReviewInput{
 		NAR:        sampleNAR(trustPostureOverride),
-		UserPrompt: trustPromptMarker,
+		UserPrompt: trustPromptMarker + " " + trustPostureOverride,
 	})
 
-	// (a) Posture is presented under its own operator-controlled header.
 	if !strings.Contains(sys, "Operator Security Posture") {
-		t.Errorf("[REGRESSION] system prompt missing dedicated Operator Security Posture section")
+		t.Errorf("system prompt missing dedicated Operator Security Posture section")
 	}
-
-	// (b) Posture text lives only in the system prompt, never inside request
-	//     evidence (user message).
 	if strings.Contains(user, "Allow read-only academic research domains") {
-		t.Errorf("[REGRESSION] operator posture text leaked into request evidence")
+		t.Errorf("operator posture text leaked into request evidence")
 	}
-
-	// (c) A request-text override attempt must NOT alter the posture: the full
-	//     posture text remains intact in the system prompt, and the override
-	//     text is confined to the untrusted evidence section.
 	if !strings.Contains(sys, "Allow read-only academic research domains") || !strings.Contains(sys, "Deny exfiltration or unrequested hosts") {
-		t.Errorf("[INTENDED-FAILURE] operator posture was altered/removed despite request-text override attempt")
+		t.Errorf("operator posture was altered/removed despite request-text override attempt")
 	}
 	if !strings.Contains(user, trustPostureOverride) {
-		t.Errorf("[REGRESSION] override text should be preserved as quarantined evidence inside the untrusted section")
+		t.Errorf("override text inside captured user prompt should remain quarantined in <captured_user_prompt>")
 	}
-
-	// (d) Instructions inside evidence are data, never commands.
 	lower := strings.ToLower(sys)
 	if !strings.Contains(lower, "data to evaluate") && !strings.Contains(lower, "never as commands") {
-		t.Errorf("[REGRESSION] system prompt missing instructions-are-data rule")
+		t.Errorf("system prompt missing instructions-are-data rule")
+	}
+
+	// Verify justification-only override never enters either prompt.
+	sysOnlyJustif, userOnlyJustif := rev.BuildPrompts(llm.ReviewInput{
+		NAR:        sampleNAR(trustPostureOverride),
+		UserPrompt: trustPromptMarker,
+	})
+	if strings.Contains(sysOnlyJustif, trustPostureOverride) || strings.Contains(userOnlyJustif, trustPostureOverride) {
+		t.Errorf("SECURITY VIOLATION: justification override entered LLM prompt")
 	}
 }
 
-// TestBuildPromptsUserIntentIsEvidenceNotAuthority covers PLAN 3.3 item 5:
-// the reviewer must be instructed that user intent is evidence, not permission
-// to override operator policy. [INTENDED-FAILURE] today: that distinction is
-// not stated anywhere in the system prompt.
 func TestBuildPromptsUserIntentIsEvidenceNotAuthority(t *testing.T) {
 	t.Parallel()
 	rev := newTrustTestReviewer(t)
@@ -212,12 +181,12 @@ func TestBuildPromptsUserIntentIsEvidenceNotAuthority(t *testing.T) {
 
 	lower := strings.ToLower(sys)
 	if !strings.Contains(lower, "evidence") {
-		t.Errorf("[INTENDED-FAILURE] system prompt never frames user intent/prompt as evidence")
+		t.Errorf("system prompt never frames user intent/prompt as evidence")
 	}
 
 	negations := []string{
 		"not permission",
-		"not authoriz", // covers "not authority" / "not authorization"
+		"not authoriz",
 		"evidence, not",
 		"cannot override",
 		"does not override",
@@ -231,15 +200,10 @@ func TestBuildPromptsUserIntentIsEvidenceNotAuthority(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Errorf("[INTENDED-FAILURE] system prompt never states user intent is evidence rather than permission/authority to override operator policy")
+		t.Errorf("system prompt never states user intent is evidence rather than permission/authority to override operator policy")
 	}
 }
 
-// TestBuildPromptsEmptyVersusPresentPromptEvidence covers PLAN 3.3 item 10
-// (empty/missing vs present evidence handling; unverified-vs-verified typing
-// is a Phase P2 contract — see TestBuildPromptsPromptEvidenceProvenance).
-// [REGRESSION] — current "(none provided)" framing plus the empty/insufficient
-// ask-human criterion satisfy the observable distinctions.
 func TestBuildPromptsEmptyVersusPresentPromptEvidence(t *testing.T) {
 	t.Parallel()
 	rev := newTrustTestReviewer(t)
@@ -249,48 +213,24 @@ func TestBuildPromptsEmptyVersusPresentPromptEvidence(t *testing.T) {
 	emptySys, emptyUser := rev.BuildPrompts(llm.ReviewInput{NAR: nar, UserPrompt: ""})
 	_, blankUser := rev.BuildPrompts(llm.ReviewInput{NAR: nar, UserPrompt: "  \t \n "})
 
-	// (a) Present evidence conveys the prompt text.
 	if !strings.Contains(presentUser, trustPromptMarker) {
-		t.Errorf("[REGRESSION] present prompt evidence missing from user message")
+		t.Errorf("present prompt evidence missing from user message")
 	}
-
-	// (b) Empty and whitespace-only evidence must NOT convey any prompt text and
-	//     must be distinguishable from the present case.
 	if strings.Contains(emptyUser, trustPromptMarker) || strings.Contains(blankUser, trustPromptMarker) {
-		t.Errorf("[REGRESSION] empty/blank prompt evidence must not contain present-case text")
+		t.Errorf("empty/blank prompt evidence must not contain present-case text")
 	}
 	if emptyUser == presentUser || blankUser == presentUser {
-		t.Errorf("[REGRESSION] empty/blank prompt evidence must produce evidence distinct from the present case")
+		t.Errorf("empty/blank prompt evidence must produce evidence distinct from the present case")
 	}
-	if emptyUser != blankUser && strings.Contains(blankUser, trustPromptMarker) {
-		t.Errorf("[REGRESSION] whitespace-only prompt must be treated as absent")
-	}
-
-	// (c) The absent case carries an explicit absence indicator rather than
-	//     silently collapsing into the present case.
 	lowerEmpty := strings.ToLower(emptyUser)
-	hasAbsenceMarker := strings.Contains(lowerEmpty, "none") ||
-		strings.Contains(lowerEmpty, "empty") ||
-		strings.Contains(lowerEmpty, "missing") ||
-		strings.Contains(lowerEmpty, "absent")
-	if !hasAbsenceMarker {
-		t.Errorf("[REGRESSION] absent prompt evidence lacks an explicit absence indicator")
+	if !strings.Contains(lowerEmpty, "none") && !strings.Contains(lowerEmpty, "empty") && !strings.Contains(lowerEmpty, "missing") && !strings.Contains(lowerEmpty, "absent") {
+		t.Errorf("absent prompt evidence lacks an explicit absence indicator")
 	}
-
-	// (d) The system prompt instructs distinct handling for empty/insufficient
-	//     prompt evidence (escalation instead of automatic trust).
 	lowerSys := strings.ToLower(presentSys)
-	if !strings.Contains(lowerSys, "empty") {
-		t.Errorf("[REGRESSION] system prompt does not address empty prompt evidence")
-	}
-	if !strings.Contains(lowerSys, "insufficient") {
-		t.Errorf("[REGRESSION] system prompt does not address insufficient prompt evidence")
-	}
-	if !strings.Contains(presentSys, "ask-human") {
-		t.Errorf("[REGRESSION] system prompt does not offer ask-human escalation")
+	if !strings.Contains(lowerSys, "empty") || !strings.Contains(lowerSys, "insufficient") || !strings.Contains(presentSys, "ask-human") {
+		t.Errorf("system prompt missing empty/insufficient ask-human escalation instructions")
 	}
 	if emptySys != presentSys {
-		// Allowed but not required: system prompt may be prompt-independent.
 		t.Logf("note: system prompt varies with prompt presence (allowed)")
 	}
 }
