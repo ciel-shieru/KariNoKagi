@@ -793,8 +793,8 @@ controllers:
 	if got := cardResp.Header.Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
-	if !strings.Contains(cardHTML, "Verified User Prompt") || !strings.Contains(cardHTML, sentinelPrompt) {
-		t.Fatalf("expected Replica A review card to fetch and render cross-replica Verified User Prompt from Replica B")
+	if !strings.Contains(cardHTML, "Captured User Prompt (Unverified — In-Pod Hook)") || !strings.Contains(cardHTML, sentinelPrompt) {
+		t.Fatalf("expected Replica A review card to fetch and render cross-replica unverified captured prompt from Replica B")
 	}
 
 	// Submit human approval to Replica A.

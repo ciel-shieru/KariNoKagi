@@ -54,6 +54,7 @@ func baseLLMConfig(baseURL string, mode config.LLMAPIMode) *config.Config {
 	cfg.ReviewMode = config.ReviewModeLLM
 	cfg.LLMAPIMode = mode
 	cfg.LLMBaseURL = baseURL
+	cfg.LLMAllowInsecureHTTP = true
 	cfg.LLMModel = "reviewer-model-v1"
 	cfg.LLMAPIKey = logging.NewSecret("sk-super-secret-llm-key-999")
 	cfg.LLMTimeout = 2 * time.Second

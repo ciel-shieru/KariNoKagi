@@ -39,10 +39,10 @@ const (
 	PromptTrustMissing PromptTrust = "missing"
 	// PromptTrustUnverified means prompt bytes were captured in-agent by the
 	// harness hook and stored verbatim as claimed-task evidence. The server
-	// cannot distinguish them from agent-fabricated content. Under this state
-	// an allow is permitted only if every expected permission item is
-	// necessary_inference; explicit (prompt-citation) support is coerced to
-	// uncertain (item-level rules land with Stage P10; ADR 0016 §3).
+	// cannot distinguish them from agent-fabricated content. Under ADR 0018,
+	// explicit and necessary_inference are treated symmetrically and auto-allow
+	// is governed explicitly by PROMPT_TRUST_MIN_FOR_AUTO_ALLOW (verified vs.
+	// unverified; default unverified).
 	PromptTrustUnverified PromptTrust = "unverified"
 	// PromptTrustVerified is RESERVED for the future trusted-witness
 	// architecture described above. No current-topology code path produces it;

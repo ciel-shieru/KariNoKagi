@@ -125,6 +125,7 @@ func newPrivacyStack(t *testing.T, decisionJSON string, escalation bool, promptS
 	cfg := newTestConfig(t, func(c *config.Config) {
 		c.ReviewMode = config.ReviewModeLLM
 		c.LLMBaseURL = srvLLM.URL + "/v1"
+		c.LLMAllowInsecureHTTP = true
 		c.LLMModel = "privacy-test-model"
 		c.ReviewTimeout = 300 * time.Millisecond
 		c.WebhookURL = "https://hooks.example.test/karinokagi"

@@ -61,6 +61,7 @@ func itemTestConfig(baseURL string) *config.Config {
 	cfg.ReviewMode = config.ReviewModeLLM
 	cfg.LLMAPIMode = config.LLMAPIModeChatCompletions
 	cfg.LLMBaseURL = baseURL
+	cfg.LLMAllowInsecureHTTP = true
 	cfg.LLMModel = "reviewer-model-v1"
 	cfg.LLMTimeout = 2 * time.Second
 	cfg.LLMTemperature = 0.0
@@ -302,6 +303,7 @@ func TestAggregateDecisionSupportRiskAndTrustRules(t *testing.T) {
 	cases := []struct {
 		name     string
 		trust    identity.PromptTrust
+		minTrust identity.PromptTrust
 		global   Action
 		code     ReasonCode
 		supports [2]string
@@ -309,36 +311,44 @@ func TestAggregateDecisionSupportRiskAndTrustRules(t *testing.T) {
 		want     Action
 		wantCode ReasonCode
 	}{
-		{"verified allow all necessary_inference safe", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
-		{"verified allow all explicit safe", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
-		{"verified allow mixed supported safe", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
-		{"verified any unsupported denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "unsupported"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
-		{"verified any uncertain support escalates", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "uncertain"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
-		{"verified any uncertain policy_risk escalates", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "uncertain"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
-		{"verified explicit prohibited denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "prohibited"}, ActionDeny, ReasonCodePolicyViolation},
-		{"verified global deny dominates", identity.PromptTrustVerified, ActionDeny, ReasonCodeOverbroadScope, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeOverbroadScope},
-		{"verified global ask-human passthrough", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman},
-		{"unverified allow all necessary_inference safe", identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
-		{"unverified explicit coerced to uncertain", identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeUnverifiedExplicit},
-		{"unverified unsupported still denies", identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"unsupported", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
-		// ADR 0017 C2: ActionDeny dominates Unverified explicit coercion and uncertain!
-		{"unverified explicit prohibited deny stays deny", identity.PromptTrustUnverified, ActionDeny, ReasonCodeExfiltrationOrSecretRisk, [2]string{"explicit", "explicit"}, [2]string{"prohibited", "safe"}, ActionDeny, ReasonCodeExfiltrationOrSecretRisk},
-		{"unverified explicit uncertain global deny stays deny", identity.PromptTrustUnverified, ActionDeny, ReasonCodePromptInjectionSuspected, [2]string{"explicit", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodePromptInjectionSuspected},
-		{"unverified unsupported + uncertain denies", identity.PromptTrustUnverified, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence, [2]string{"unsupported", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodeUnsupportedDestination},
-		{"unverified allow with deny reason_code denies", identity.PromptTrustUnverified, ActionAllow, ReasonCodePolicyViolation, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodePolicyViolation},
-		{"unverified allow with ask-human reason_code escalates", identity.PromptTrustUnverified, ActionAllow, ReasonCodeOperatorPolicyRequiresHuman, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman},
-		{"unverified allow with invalid reason_code denies", identity.PromptTrustUnverified, ActionAllow, ReasonCodeReviewerError, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
+		{"verified allow all necessary_inference safe", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"verified allow all explicit safe", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"verified allow mixed supported safe", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"verified any unsupported denies", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "unsupported"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		{"verified any uncertain support escalates", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "uncertain"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
+		{"verified any uncertain policy_risk escalates", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "uncertain"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
+		{"verified explicit prohibited denies", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "prohibited"}, ActionDeny, ReasonCodePolicyViolation},
+		{"verified global deny dominates", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionDeny, ReasonCodeOverbroadScope, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeOverbroadScope},
+		{"verified global ask-human passthrough", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman},
+		// ADR 0018 C3: Unverified explicit and necessary_inference are symmetric under PROMPT_TRUST_MIN_FOR_AUTO_ALLOW.
+		{"unverified min=unverified allows necessary_inference", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"unverified min=unverified allows explicit symmetrically", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAllow, ReasonCodeTaskCorroborated},
+		{"unverified min=verified escalates necessary_inference", identity.PromptTrustUnverified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodePromptTrustInsufficient},
+		{"unverified min=verified escalates explicit", identity.PromptTrustUnverified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodePromptTrustInsufficient},
+		{"unverified min=empty fails closed to verified", identity.PromptTrustUnverified, "", ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodePromptTrustInsufficient},
+		{"unverified min=missing fails closed to verified", identity.PromptTrustUnverified, identity.PromptTrustMissing, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodePromptTrustInsufficient},
+		{"unverified min=unknown fails closed to verified", identity.PromptTrustUnverified, identity.PromptTrust("bogus"), ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodePromptTrustInsufficient},
+		{"missing min=unverified still vetoes allow", identity.PromptTrustMissing, identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeMissingPromptProvenance},
+		{"unverified unsupported still denies", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"unsupported", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		// ADR 0017 C2 & ADR 0018: ActionDeny dominates everything regardless of minTrust.
+		{"unverified explicit prohibited deny stays deny (min=unverified)", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionDeny, ReasonCodeExfiltrationOrSecretRisk, [2]string{"explicit", "explicit"}, [2]string{"prohibited", "safe"}, ActionDeny, ReasonCodeExfiltrationOrSecretRisk},
+		{"unverified explicit prohibited deny stays deny (min=verified)", identity.PromptTrustUnverified, identity.PromptTrustVerified, ActionDeny, ReasonCodeExfiltrationOrSecretRisk, [2]string{"explicit", "explicit"}, [2]string{"prohibited", "safe"}, ActionDeny, ReasonCodeExfiltrationOrSecretRisk},
+		{"unverified explicit uncertain global deny stays deny", identity.PromptTrustUnverified, identity.PromptTrustVerified, ActionDeny, ReasonCodePromptInjectionSuspected, [2]string{"explicit", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodePromptInjectionSuspected},
+		{"unverified unsupported + uncertain denies", identity.PromptTrustUnverified, identity.PromptTrustVerified, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence, [2]string{"unsupported", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		{"unverified allow with deny reason_code denies", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionAllow, ReasonCodePolicyViolation, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodePolicyViolation},
+		{"unverified allow with ask-human reason_code escalates", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionAllow, ReasonCodeOperatorPolicyRequiresHuman, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeOperatorPolicyRequiresHuman},
+		{"unverified allow with invalid reason_code denies", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionAllow, ReasonCodeReviewerError, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
 		// Finding 1: ActionAskHuman with deny-category or invalid/server-synthesized reason_code dominates uncertain.
-		{"ask-human with exfiltration deny reason_code denies", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeExfiltrationOrSecretRisk, [2]string{"uncertain", "necessary_inference"}, [2]string{"uncertain", "safe"}, ActionDeny, ReasonCodeExfiltrationOrSecretRisk},
-		{"ask-human with prompt injection deny reason_code denies", identity.PromptTrustUnverified, ActionAskHuman, ReasonCodePromptInjectionSuspected, [2]string{"explicit", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodePromptInjectionSuspected},
-		{"ask-human with server-synthesized reason_code denies invalid", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeReviewerError, [2]string{"uncertain", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
-		{"ask-human with unknown reason_code denies invalid", identity.PromptTrustVerified, ActionAskHuman, ReasonCode("unknown_reason_code"), [2]string{"uncertain", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
-		{"ask-human with allow reason_code escalates ambiguous", identity.PromptTrustVerified, ActionAskHuman, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
+		{"ask-human with exfiltration deny reason_code denies", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAskHuman, ReasonCodeExfiltrationOrSecretRisk, [2]string{"uncertain", "necessary_inference"}, [2]string{"uncertain", "safe"}, ActionDeny, ReasonCodeExfiltrationOrSecretRisk},
+		{"ask-human with prompt injection deny reason_code denies", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionAskHuman, ReasonCodePromptInjectionSuspected, [2]string{"explicit", "uncertain"}, [2]string{"safe", "uncertain"}, ActionDeny, ReasonCodePromptInjectionSuspected},
+		{"ask-human with server-synthesized reason_code denies invalid", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAskHuman, ReasonCodeReviewerError, [2]string{"uncertain", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
+		{"ask-human with unknown reason_code denies invalid", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAskHuman, ReasonCode("unknown_reason_code"), [2]string{"uncertain", "necessary_inference"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeInvalidDecision},
+		{"ask-human with allow reason_code escalates ambiguous", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAskHuman, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeAmbiguousTaskOrEvidence},
 		// Finding 3: extra AggregateDecision matrix rows.
-		{"unverified deny explicit safe stays deny", identity.PromptTrustUnverified, ActionDeny, ReasonCodePolicyViolation, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodePolicyViolation},
-		{"unknown policy_risk denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "unknown_risk"}, ActionDeny, ReasonCodePolicyViolation},
-		{"unknown task_support denies", identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "unknown_support"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
-		{"missing allow explicit empty evidence escalates missing_prompt_provenance", identity.PromptTrustMissing, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeMissingPromptProvenance},
+		{"unverified deny explicit safe stays deny", identity.PromptTrustUnverified, identity.PromptTrustUnverified, ActionDeny, ReasonCodePolicyViolation, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodePolicyViolation},
+		{"unknown policy_risk denies", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "necessary_inference"}, [2]string{"safe", "unknown_risk"}, ActionDeny, ReasonCodePolicyViolation},
+		{"unknown task_support denies", identity.PromptTrustVerified, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"necessary_inference", "unknown_support"}, [2]string{"safe", "safe"}, ActionDeny, ReasonCodeUnsupportedDestination},
+		{"missing allow explicit empty evidence escalates missing_prompt_provenance", identity.PromptTrustMissing, identity.PromptTrustVerified, ActionAllow, ReasonCodeTaskCorroborated, [2]string{"explicit", "explicit"}, [2]string{"safe", "safe"}, ActionAskHuman, ReasonCodeMissingPromptProvenance},
 	}
 
 	for _, tc := range cases {
@@ -347,12 +357,23 @@ func TestAggregateDecisionSupportRiskAndTrustRules(t *testing.T) {
 				assessment(expected[0].ID, tc.supports[0], tc.risks[0]),
 				assessment(expected[1].ID, tc.supports[1], tc.risks[1]),
 			}
-			dec := AggregateDecision(expected, decisionWithItems(tc.global, tc.code, items...), tc.trust)
+			dec := AggregateDecisionWithPolicy(expected, decisionWithItems(tc.global, tc.code, items...), tc.trust, tc.minTrust)
 			if dec.Action != tc.want || dec.ReasonCode != tc.wantCode {
 				t.Errorf("got (%q, %q), want (%q, %q)", dec.Action, dec.ReasonCode, tc.want, tc.wantCode)
 			}
 		})
 	}
+
+	t.Run("AggregateDecision defaults fail-closed to verified", func(t *testing.T) {
+		items := []ItemAssessment{
+			assessment(expected[0].ID, TaskSupportNecessaryInference, PolicyRiskSafe),
+			assessment(expected[1].ID, TaskSupportNecessaryInference, PolicyRiskSafe),
+		}
+		dec := AggregateDecision(expected, decisionWithItems(ActionAllow, ReasonCodeTaskCorroborated, items...), identity.PromptTrustUnverified)
+		if dec.Action != ActionAskHuman || dec.ReasonCode != ReasonCodePromptTrustInsufficient {
+			t.Errorf("AggregateDecision(Unverified) = (%q, %q), want (ask-human, prompt_trust_insufficient)", dec.Action, dec.ReasonCode)
+		}
+	})
 
 	t.Run("missing trust never allows", func(t *testing.T) {
 		items := []ItemAssessment{

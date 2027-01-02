@@ -123,6 +123,10 @@
           "type": "string",
           "pattern": "^([0-9]+(\\.[0-9]+)?(s|m|h))+$"
         },
+        "promptTrustMinForAutoAllow": {
+          "type": "string",
+          "enum": ["verified", "unverified"]
+        },
         "denyReasonPresets": {
           "type": "array",
           "items": {
@@ -161,6 +165,24 @@
             "minLength": 1
           }
         },
+        "requireHumanFQDNPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "requireHumanPorts": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        },
+        "requireHumanPodDestinations": {
+          "type": "boolean"
+        },
         "existingSecret": {
           "type": "string",
           "description": "Name of a pre-existing Kubernetes Secret in the release namespace supplying API keys and tokens."
@@ -179,6 +201,9 @@
             "baseURL": {
               "type": "string",
               "pattern": "^(|https?://.+)$"
+            },
+            "allowInsecureHTTP": {
+              "type": "boolean"
             },
             "model": {
               "type": "string"
@@ -202,7 +227,28 @@
               "type": "string",
               "enum": ["deny", "ask-human"]
             }
-          }
+          },
+          "allOf": [
+            {
+              "if": {
+                "not": {
+                  "properties": {
+                    "allowInsecureHTTP": {
+                      "const": true
+                    }
+                  },
+                  "required": ["allowInsecureHTTP"]
+                }
+              },
+              "then": {
+                "properties": {
+                  "baseURL": {
+                    "pattern": "^(|https://.+)$"
+                  }
+                }
+              }
+            }
+          ]
         },
         "notifiers": {
           "type": "object",

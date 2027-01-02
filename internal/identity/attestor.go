@@ -400,15 +400,18 @@ func (a *OutOfBandHookAttestor) HandleAttest(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Prompt-provenance trust stamping (ADR 0016 §2): a non-empty user_prompt
-	// on request_network_access is in-agent CAPTURED evidence and stamps
-	// Unverified; an absent or explicitly empty user_prompt carries no evidence
-	// and stamps Missing (never one ambiguous state for all three provenances).
-	// Nothing under the current topology may stamp Verified: TokenReview
-	// authenticates the caller, never the prompt body (PLAN.md §2.4).
+	// Prompt-provenance trust stamping (ADR 0016 §2, ADR 0018): a prompt with
+	// visible content on request_network_access is in-agent CAPTURED evidence
+	// and stamps Unverified; an absent, empty, or whitespace/invisible-only
+	// user_prompt carries no evidence, clears req.UserPrompt, and stamps
+	// Missing (never rejecting with HTTP 400). Nothing under the current
+	// topology may stamp Verified: TokenReview authenticates the caller, never
+	// the prompt body (PLAN.md §2.4).
 	promptTrust := attest.PromptTrustMissing
-	if normalizedTool == attest.ToolRequestNetworkAccess && req.UserPrompt != "" {
+	if normalizedTool == attest.ToolRequestNetworkAccess && attest.HasVisiblePromptContent(req.UserPrompt) {
 		promptTrust = attest.PromptTrustUnverified
+	} else {
+		req.UserPrompt = ""
 	}
 
 	expiresAt := a.now().UTC().Add(a.cfg.AttestationTTL)
@@ -517,8 +520,8 @@ func (a *OutOfBandHookAttestor) ResolveMCPCall(ctx context.Context, _ *http.Requ
 	}
 	switch trust {
 	case PromptTrustUnverified:
-		if rec.UserPrompt == "" {
-			return nil, fmt.Errorf("%w: attestation claims unverified prompt provenance without prompt evidence", attest.ErrInvalidInput)
+		if !attest.HasVisiblePromptContent(rec.UserPrompt) {
+			return nil, fmt.Errorf("%w: attestation claims unverified prompt provenance without visible prompt evidence", attest.ErrInvalidInput)
 		}
 	case PromptTrustMissing:
 		if rec.UserPrompt != "" {

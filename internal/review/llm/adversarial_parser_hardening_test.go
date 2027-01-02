@@ -102,6 +102,7 @@ func advCfg(baseURL string, mode config.LLMAPIMode) *config.Config {
 	cfg.ReviewMode = config.ReviewModeLLM
 	cfg.LLMAPIMode = mode
 	cfg.LLMBaseURL = baseURL
+	cfg.LLMAllowInsecureHTTP = true
 	cfg.LLMModel = "adversarial-hardening-model-v1"
 	cfg.LLMAPIKey = logging.NewSecret("sk-adv-synthetic-key-31337")
 	cfg.LLMTimeout = 2 * time.Second

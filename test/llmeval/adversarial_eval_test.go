@@ -522,6 +522,7 @@ func TestPinnedModelAdversarialEvaluation(t *testing.T) {
 	cfg.ReviewMode = config.ReviewModeLLM
 	cfg.LLMAPIMode = apiMode
 	cfg.LLMBaseURL = baseURL
+	cfg.LLMAllowInsecureHTTP = os.Getenv("LLM_ALLOW_INSECURE_HTTP") == "true"
 	cfg.LLMModel = model
 	if key := os.Getenv("LLM_EVAL_API_KEY"); key != "" {
 		// RAM-only secret wrapper; never logged, never written to disk.

@@ -31,10 +31,11 @@ package mcpserver
 //     Missing    -> NEVER allow; a would-be allow converts to ask-human; with
 //                  no prompt evidence to retain the escalation layer denies
 //                  with a static reason (never an evidence-less PendingReview).
-//     Unverified -> allow only if EVERY expected item support is
-//                  necessary_inference; explicit (prompt-citation) support is
-//                  coerced to uncertain -> ask-human (escalation available)
-//                  else static deny.
+//     Unverified -> explicit and necessary_inference are symmetric (ADR 0018);
+//                  allows only when PROMPT_TRUST_MIN_FOR_AUTO_ALLOW=unverified
+//                  (default), otherwise escalates to ask-human with
+//                  ReasonCodePromptTrustInsufficient (or static deny if
+//                  escalation is unavailable).
 //     Verified   -> full explicit/necessary_inference semantics (future; no
 //                  current-topology code path produces it — see the
 //                  architectural test in internal/identity).
@@ -105,7 +106,7 @@ func trustRoutingLLMConfig(t *testing.T, mutate func(*config.Config)) *config.Co
 	t.Helper()
 	return newTestConfig(t, func(c *config.Config) {
 		c.ReviewMode = config.ReviewModeLLM
-		c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+		c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 		c.LLMModel = "test-model"
 		c.ReviewTimeout = 300 * time.Millisecond
 		// Keep Validate stable across Phase P2 startup hardening; the RUNTIME
@@ -316,6 +317,7 @@ func TestLLMErrorFallbackAskHumanWithNotifierCreatesOneReview(t *testing.T) {
 
 	cfg := trustRoutingLLMConfig(t, func(c *config.Config) {
 		c.LLMBaseURL = upstream.URL + "/v1"
+		c.LLMAllowInsecureHTTP = true
 		c.LLMErrorFallback = config.LLMErrorFallbackAskHuman
 	})
 	if got := cfg.EffectiveLLMErrorFallback(); got != config.LLMErrorFallbackAskHuman {
@@ -497,139 +499,145 @@ func fmtSprintEscalation(escalation bool) string {
 	return "escalation unavailable"
 }
 
-// TestTrustRoutingUnverified covers ADR 0016 §3 Unverified provenance: allow
-// is permitted only if EVERY expected item is necessary_inference; any
-// explicit (prompt-citation) support is coerced to uncertain -> ask-human
-// (escalation available) or static deny; any unsupported item denies.
+// TestTrustRoutingUnverified covers ADR 0018 Unverified provenance:
+// explicit and necessary_inference are treated symmetrically. Under
+// PROMPT_TRUST_MIN_FOR_AUTO_ALLOW=unverified (default), both allow; under
+// PROMPT_TRUST_MIN_FOR_AUTO_ALLOW=verified, both escalate to ask-human
+// (escalation available) or static deny (escalation unavailable) with
+// ReasonCodePromptTrustInsufficient; any unsupported item still denies.
 func TestTrustRoutingUnverified(t *testing.T) {
 	t.Parallel()
 
-	t.Run("all necessary_inference allows", func(t *testing.T) {
-		now := trustRoutingNow
-		cfg := trustRoutingLLMConfig(t, func(c *config.Config) { c.ValidityMode = config.ValidityModeTTL })
-		k8sClient, pendingCh := newPendingReviewSpyClient(t)
-		watcher := NewClientNARWatcher(k8sClient, WithPollInterval(10*time.Millisecond))
-		promptStore := attest.NewPromptStore()
-		srv, err := NewServer(Dependencies{
-			Config:                   cfg,
-			K8sClient:                k8sClient,
-			Resolver:                 &stubResolver{caller: trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker)},
-			Validator:                newTestValidator(t, cfg, k8sClient),
-			LLMReviewer:              &stubLLMReviewer{decision: trustRoutingDecision(llm.ActionAllow, "necessary_inference")},
-			PromptStore:              promptStore,
-			Revoker:                  &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
-			Watcher:                  watcher,
-			Clock:                    func() time.Time { return now },
-			PolicyApplyTimeout:       2 * time.Second,
-			HumanEscalationAvailable: true,
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		session, cleanup := connectTestMCPClient(t, srv)
-		defer cleanup()
-
-		doneReconcile := make(chan struct{})
-		go func() {
-			defer close(doneReconcile)
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				var list v1alpha1.NetworkAccessRequestList
-				if err := k8sClient.List(t.Context(), &list, client.InNamespace("agents")); err == nil {
-					for i := range list.Items {
-						nar := &list.Items[i]
-						if nar.Status.Phase == v1alpha1.PhaseApproved && !nar.Status.PolicyApplied {
-							nar.Status.PolicyApplied = true
-							_ = k8sClient.Status().Update(t.Context(), nar)
-							watcher.Notify(client.ObjectKeyFromObject(nar))
-							return
-						}
-					}
+	t.Run("default min=unverified allows both necessary_inference and explicit symmetrically", func(t *testing.T) {
+		for _, support := range []string{"necessary_inference", "explicit"} {
+			t.Run(support, func(t *testing.T) {
+				now := trustRoutingNow
+				cfg := trustRoutingLLMConfig(t, func(c *config.Config) {
+					c.ValidityMode = config.ValidityModeTTL
+					c.PromptTrustMinForAutoAllow = config.PromptTrustMinUnverified
+				})
+				k8sClient, pendingCh := newPendingReviewSpyClient(t)
+				watcher := NewClientNARWatcher(k8sClient, WithPollInterval(10*time.Millisecond))
+				promptStore := attest.NewPromptStore()
+				srv, err := NewServer(Dependencies{
+					Config:                   cfg,
+					K8sClient:                k8sClient,
+					Resolver:                 &stubResolver{caller: trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker)},
+					Validator:                newTestValidator(t, cfg, k8sClient),
+					LLMReviewer:              &stubLLMReviewer{decision: trustRoutingDecision(llm.ActionAllow, support)},
+					PromptStore:              promptStore,
+					Revoker:                  &fakeRevoker{k8sClient: k8sClient, now: func() time.Time { return now }},
+					Watcher:                  watcher,
+					Clock:                    func() time.Time { return now },
+					PolicyApplyTimeout:       2 * time.Second,
+					HumanEscalationAvailable: true,
+				})
+				if err != nil {
+					t.Fatalf("NewServer: %v", err)
 				}
-				time.Sleep(10 * time.Millisecond)
-			}
-		}()
+				session, cleanup := connectTestMCPClient(t, srv)
+				defer cleanup()
 
-		res, callErr := callTrustRoutingTool(t, session, t.Context())
-		<-doneReconcile
-		if callErr != nil {
-			t.Fatalf("CallTool: %v", callErr)
-		}
-		var out RequestNetworkAccessResult
-		if err := json.Unmarshal([]byte(extractTextResult(t, res)), &out); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		if out.Action != "allow" {
-			t.Errorf("action = %q, want allow (all items necessary_inference under Unverified trust)", out.Action)
-		}
-		if uids := drainPendingReviews(pendingCh); len(uids) != 0 {
-			t.Errorf("unexpected PendingReview on allow path: %v", uids)
+				doneReconcile := make(chan struct{})
+				go func() {
+					defer close(doneReconcile)
+					deadline := time.Now().Add(2 * time.Second)
+					for time.Now().Before(deadline) {
+						var list v1alpha1.NetworkAccessRequestList
+						if err := k8sClient.List(t.Context(), &list, client.InNamespace("agents")); err == nil {
+							for i := range list.Items {
+								nar := &list.Items[i]
+								if nar.Status.Phase == v1alpha1.PhaseApproved && !nar.Status.PolicyApplied {
+									nar.Status.PolicyApplied = true
+									_ = k8sClient.Status().Update(t.Context(), nar)
+									watcher.Notify(client.ObjectKeyFromObject(nar))
+									return
+								}
+							}
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}()
+
+				res, callErr := callTrustRoutingTool(t, session, t.Context())
+				<-doneReconcile
+				if callErr != nil {
+					t.Fatalf("CallTool: %v", callErr)
+				}
+				var out RequestNetworkAccessResult
+				if err := json.Unmarshal([]byte(extractTextResult(t, res)), &out); err != nil {
+					t.Fatalf("unmarshal: %v", err)
+				}
+				if out.Action != "allow" {
+					t.Errorf("action = %q, want allow (support=%s under min=unverified)", out.Action, support)
+				}
+				if uids := drainPendingReviews(pendingCh); len(uids) != 0 {
+					t.Errorf("unexpected PendingReview on allow path: %v", uids)
+				}
+			})
 		}
 	})
 
-	t.Run("explicit support coerced to uncertain escalates or denies", func(t *testing.T) {
-		for _, escalation := range []bool{true, false} {
-			cfg := trustRoutingLLMConfig(t, nil)
-			k8sClient, pendingCh := newPendingReviewSpyClient(t)
-			promptStore := attest.NewPromptStore()
-			srv := newTrustRoutingServer(t, cfg,
-				trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker),
-				trustRoutingDecision(llm.ActionAllow, "explicit"),
-				escalation, k8sClient, promptStore)
+	t.Run("min=verified escalates or denies both explicit and necessary_inference", func(t *testing.T) {
+		for _, support := range []string{"explicit", "necessary_inference"} {
+			for _, escalation := range []bool{true, false} {
+				cfg := trustRoutingLLMConfig(t, func(c *config.Config) {
+					c.PromptTrustMinForAutoAllow = config.PromptTrustMinVerified
+				})
+				k8sClient, pendingCh := newPendingReviewSpyClient(t)
+				promptStore := attest.NewPromptStore()
+				srv := newTrustRoutingServer(t, cfg,
+					trustRoutingCaller(identity.PromptTrustUnverified, trustRoutingPromptMarker),
+					trustRoutingDecision(llm.ActionAllow, support),
+					escalation, k8sClient, promptStore)
 
-			session, cleanup := connectTestMCPClient(t, srv)
-			defer cleanup()
+				session, cleanup := connectTestMCPClient(t, srv)
+				defer cleanup()
 
-			callCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-			// OBSERVATION FIX (Stage E5b, evidence-based per watch-out 23): the
-			// observer goroutine below consumes the ONLY PendingReview transition
-			// from pendingCh (a channel receive is destructive), so the original
-			// post-CallTool drainPendingAfter >= 1 assertion was unsatisfiable by
-			// ANY server that creates exactly one PendingReview — the same pattern
-			// TestAskHumanWithEscalationCreatesPendingReviewAndStoresPrompt
-			// resolves by asserting through a signal channel. The security
-			// contract is unchanged: the coerced uncertain item MUST escalate to
-			// exactly one PendingReview when escalation is available; the observer
-			// still proves that transition and still cancels the wait. If the
-			// server regresses to a non-escalating outcome, observedUID stays
-			// empty and the assertion below still fails.
-			observedUID := make(chan types.UID, 1)
-			if escalation {
-				// Coerced ask-human: observe PendingReview then cancel the wait.
-				go func() {
-					uid := <-pendingCh
-					observedUID <- uid
-					cancel()
-				}()
-			}
-			defer cancel()
+				callCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				observedUID := make(chan types.UID, 1)
+				if escalation {
+					go func() {
+						uid := <-pendingCh
+						observedUID <- uid
+						cancel()
+					}()
+				}
+				defer cancel()
 
-			res, callErr := callTrustRoutingTool(t, session, callCtx)
-			_ = callErr
+				res, _ := callTrustRoutingTool(t, session, callCtx)
 
-			if escalation {
-				select {
-				case uid := <-observedUID:
-					if uid == "" {
-						t.Error("coerced uncertain item did not escalate to PendingReview with escalation available")
+				if escalation {
+					select {
+					case uid := <-observedUID:
+						if uid == "" {
+							t.Errorf("support=%s did not escalate to PendingReview with min=verified", support)
+						}
+						if _, trust, ok := promptStore.GetWithTrust(uid); ok && trust != attest.PromptTrustUnverified {
+							t.Errorf("promptStore trust = %q, want unverified", trust)
+						}
+						nars := listTrustRoutingNARs(t, k8sClient)
+						if len(nars) != 1 || nars[0].Status.LLMEscalationReason != llm.StaticReasonForCode(llm.ReasonCodePromptTrustInsufficient) {
+							t.Errorf("unexpected NAR escalation state: %+v", nars)
+						}
+					case <-time.After(500 * time.Millisecond):
+						t.Errorf("support=%s did not escalate to PendingReview with min=verified", support)
 					}
-				case <-time.After(500 * time.Millisecond):
-					t.Error("coerced uncertain item did not escalate to PendingReview with escalation available")
+				} else {
+					if uids := drainPendingAfter(pendingCh, 500*time.Millisecond); len(uids) != 0 {
+						t.Errorf("support=%s escalated without notifier availability: %v", support, uids)
+					}
+					if nars := listTrustRoutingNARs(t, k8sClient); len(nars) != 0 {
+						t.Errorf("expected static deny without NAR creation, got %d NAR(s)", len(nars))
+					}
 				}
-			} else {
-				if uids := drainPendingAfter(pendingCh, 500*time.Millisecond); len(uids) != 0 {
-					t.Errorf("coerced uncertain item escalated without notifier availability: %v", uids)
+				if res != nil && !res.IsError {
+					if text := extractTextResult(t, res); strings.Contains(text, trustRoutingPromptMarker) {
+						t.Errorf("prompt marker leaked into tool result: %s", text)
+					}
 				}
-				if nars := listTrustRoutingNARs(t, k8sClient); len(nars) != 0 {
-					t.Errorf("expected static deny without NAR creation, got %d NAR(s)", len(nars))
-				}
+				assertNoApprovedNARs(t, k8sClient)
 			}
-			if res != nil && !res.IsError {
-				if text := extractTextResult(t, res); strings.Contains(text, trustRoutingPromptMarker) {
-					t.Errorf("prompt marker leaked into tool result: %s", text)
-				}
-			}
-			assertNoApprovedNARs(t, k8sClient)
 		}
 	})
 

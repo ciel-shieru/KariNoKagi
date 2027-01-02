@@ -80,9 +80,14 @@ karinokagi:
   auditRetention: "24h"
 
   # Review subsystem mode: alert (human channels) or llm (OpenAI-compatible auto-reviewer).
+  # NOTE: Both "alert" and "llm" require at least one configured human notification provider.
   reviewMode: "alert"
   # Timeout before PendingReview requests fail closed to Denied.
   reviewTimeout: "5m"
+  # Minimum prompt provenance trust level required for automatic LLM allow:
+  # "unverified" (default; treats explicit and necessary_inference symmetrically)
+  # or "verified" (strict; escalates all unverified allows to human review).
+  promptTrustMinForAutoAllow: "unverified"
   # Optional custom deny reason presets (uses built-in 5 presets when empty).
   denyReasonPresets: []
 
@@ -95,6 +100,11 @@ karinokagi:
   blockedFQDNPatterns: []
   # Additional target namespaces blocked for pod destinations (kube-system and release namespace are always enforced).
   blockedTargetNamespaces: []
+  # Deterministic Go-enforced human escalation gates (evaluated on LLM ActionAllow; denials stay denied).
+  # Bare "*" or "**" in requireHumanFQDNPatterns escalates ALL FQDN requests to human review.
+  requireHumanFQDNPatterns: []
+  requireHumanPorts: []
+  requireHumanPodDestinations: false
 
   # Name of a pre-existing Kubernetes Secret in the release namespace injected via envFrom.
   # Store all sensitive credentials here instead of values.yaml:
@@ -104,12 +114,16 @@ karinokagi:
   existingSecret: ""
 
   # OpenAI-compatible LLM auto-reviewer configuration (used when reviewMode == "llm").
+  # Requires at least one configured human notification provider for ask-human escalations.
   llm:
     # Wire protocol: chat_completions or responses.
     apiMode: "chat_completions"
     # Fallback to json_object response_format for local inference engines lacking strict json_schema.
     jsonObjectFallback: false
+    # Must use https:// unless allowInsecureHTTP is explicitly set to true.
     baseURL: ""
+    # Allow plaintext http:// baseURL (e.g., in-cluster vLLM without TLS). Default requires https://.
+    allowInsecureHTTP: false
     model: ""
     timeout: "30s"
     temperature: 0

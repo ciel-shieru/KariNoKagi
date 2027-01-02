@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"karinokagi.jjgadgets.tech/api/v1alpha1"
+	"karinokagi.jjgadgets.tech/internal/attest"
 	"karinokagi.jjgadgets.tech/internal/config"
 )
 
@@ -24,12 +25,19 @@ const (
 	maxConflictRetries   = 5
 )
 
-// PromptProvider abstracts local + peer RAM lookup and deletion of verified
+// PromptProvider abstracts local + peer RAM lookup and deletion of captured
 // user prompts so Wave 3 wires peer RAM storage without circular imports.
 // Privacy invariant: prompts exist in RAM only and are deleted immediately on decision.
 type PromptProvider interface {
 	FetchPrompt(ctx context.Context, narUID types.UID) (string, bool)
 	DeletePrompt(narUID types.UID)
+}
+
+// PromptTrustProvider is an optional extension implemented by providers (such
+// as *peer.Client) that also return the server-derived PromptTrust alongside
+// the RAM-stored prompt (ADR 0018).
+type PromptTrustProvider interface {
+	FetchPromptWithTrust(ctx context.Context, narUID types.UID) (string, attest.PromptTrust, bool)
 }
 
 // Action is a human reviewer decision action.

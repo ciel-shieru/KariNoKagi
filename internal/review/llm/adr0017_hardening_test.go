@@ -60,7 +60,7 @@ func TestADR0017_ClosedReasonCodesAndRedaction(t *testing.T) {
 		ReasonCodeItemSetMismatch,
 		ReasonCodeMissingEvidenceClaim,
 		ReasonCodeMissingPromptProvenance,
-		ReasonCodeUnverifiedExplicit,
+		ReasonCodePromptTrustInsufficient,
 		ReasonCodeReviewerError,
 		ReasonCodeReviewerErrorEscalated,
 		ReasonCodeInvalidDecision,

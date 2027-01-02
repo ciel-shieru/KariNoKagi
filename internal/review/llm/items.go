@@ -104,7 +104,7 @@ const (
 	ReasonCodeItemSetMismatch         ReasonCode = "item_set_mismatch"
 	ReasonCodeMissingEvidenceClaim    ReasonCode = "missing_evidence_claim"
 	ReasonCodeMissingPromptProvenance ReasonCode = "missing_prompt_provenance"
-	ReasonCodeUnverifiedExplicit      ReasonCode = "unverified_explicit"
+	ReasonCodePromptTrustInsufficient ReasonCode = "prompt_trust_insufficient"
 	ReasonCodeReviewerError           ReasonCode = "reviewer_error"
 	ReasonCodeReviewerErrorEscalated  ReasonCode = "reviewer_error_escalated"
 	ReasonCodeInvalidDecision         ReasonCode = "invalid_decision"
@@ -152,8 +152,8 @@ func reasonCodeCategory(code ReasonCode) Action {
 
 // StaticReasonForCode maps every defined ReasonCode to a concise, static,
 // non-sensitive operator-facing reason string safe to persist in Kubernetes
-// CRs, outbound notifications, and MCP tool results (ADR 0017). Unknown codes
-// map to a static unrecognized-decision string without echoing code.
+// CRs, outbound notifications, and MCP tool results (ADR 0017, ADR 0018).
+// Unknown codes map to a static unrecognized-decision string without echoing code.
 func StaticReasonForCode(code ReasonCode) string {
 	switch code {
 	case ReasonCodeTaskCorroborated:
@@ -180,8 +180,8 @@ func StaticReasonForCode(code ReasonCode) string {
 		return "request denied: item evidence was cited although no prompt evidence was delivered"
 	case ReasonCodeMissingPromptProvenance:
 		return "request cannot be automatically allowed: prompt provenance is missing"
-	case ReasonCodeUnverifiedExplicit:
-		return "escalating to human review: explicit prompt-citation support requires human confirmation under unverified prompt provenance"
+	case ReasonCodePromptTrustInsufficient:
+		return "escalating to human review: prompt provenance trust level does not meet PROMPT_TRUST_MIN_FOR_AUTO_ALLOW"
 	case ReasonCodeReviewerError:
 		return "request denied: LLM auto-reviewer failed closed due to an internal review error"
 	case ReasonCodeReviewerErrorEscalated:
@@ -436,28 +436,27 @@ func dedupePorts(ports []v1alpha1.PortSpec) []v1alpha1.PortSpec {
 	return out
 }
 
-// effectiveTaskSupport isolates the ADR 0016 §3 Unverified prompt-provenance
-// coercion seam pending Phase 3: under Unverified trust, explicit
-// (prompt-citation) support is coerced to uncertain. Evaluated strictly AFTER
-// ActionDeny dominance so denials are never downgraded to ask-human.
-func effectiveTaskSupport(support string, trust attest.PromptTrust) string {
-	if trust == attest.PromptTrustUnverified && support == TaskSupportExplicit {
-		return TaskSupportUncertain
-	}
-	return support
+// AggregateDecision applies the deterministic, order-independent trust,
+// task_support, policy_risk, and reason_code rules of ADR 0017 and ADR 0018
+// using the fail-closed default minTrustForAutoAllow = attest.PromptTrustVerified.
+// Callers honoring PROMPT_TRUST_MIN_FOR_AUTO_ALLOW should call
+// AggregateDecisionWithPolicy directly.
+func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptTrust) Decision {
+	return AggregateDecisionWithPolicy(expected, parsed, trust, attest.PromptTrustVerified)
 }
 
-// AggregateDecision applies the deterministic, order-independent trust,
-// task_support, policy_risk, and reason_code rules of ADR 0017 (preserving
-// ADR 0016 §3 Unverified coercion) to a parsed decision against the
-// server-derived expected item set. Precedence order is literal:
+// AggregateDecisionWithPolicy applies the deterministic, order-independent
+// trust, task_support, policy_risk, and reason_code rules of ADR 0017 and
+// ADR 0018 to a parsed decision against the server-derived expected item set.
+// explicit and necessary_inference are treated symmetrically under Unverified
+// provenance. Precedence order is literal:
 //
 //	(0) len(expected) > MaxAssessedItems => deterministic deny (items_cap_exceeded);
 //	(1) len(expected) == 0 || !exactItemSetMatch => deny (item_set_mismatch);
-//	(2) unknown/zero trust normalizes to Missing; Missing with any non-empty
-//	    item Evidence => deny (missing_evidence_claim);
-//	(3) DENY DOMINATES EVERYTHING (evaluated BEFORE uncertain/ask-human and
-//	    BEFORE unverified explicit coercion):
+//	(2) unknown/zero trust normalizes to Missing; unknown/empty minTrustForAutoAllow
+//	    fails closed to Verified (only PromptTrustUnverified permits Unverified);
+//	    Missing with any non-empty item Evidence => deny (missing_evidence_claim);
+//	(3) DENY DOMINATES EVERYTHING (unaffected by minTrustForAutoAllow):
 //	    - any prohibited or unrecognized policy_risk => deny;
 //	    - any unsupported or unrecognized task_support => deny;
 //	    - parsed.Action == ActionDeny => deny;
@@ -465,13 +464,15 @@ func effectiveTaskSupport(support string, trust attest.PromptTrust) string {
 //	    - parsed.Action == ActionAllow or ActionAskHuman with deny-category
 //	      reason_code => deny (preserving that code), or invalid reason_code
 //	      => deny (invalid_decision);
-//	(4) Uncertain / Ask-Human (raw uncertain, Unverified explicit coercion,
-//	    parsed.Action == ActionAskHuman, or ask-human-category reason_code);
-//	(5) Allow (all items policy_risk=safe, effectiveTaskSupport in
+//	(4) Uncertain / Ask-Human (raw uncertain, parsed.Action == ActionAskHuman,
+//	    or ask-human-category reason_code);
+//	(5) Allow (all items policy_risk=safe, task_support in
 //	    {explicit, necessary_inference}, ActionAllow, reason_code=task_corroborated):
-//	    Missing trust converts to ActionAskHuman (missing_prompt_provenance);
-//	    otherwise ActionAllow.
-func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptTrust) Decision {
+//	    - Missing trust => ActionAskHuman (missing_prompt_provenance);
+//	    - Unverified trust when minTrustForAutoAllow == Verified => ActionAskHuman
+//	      (prompt_trust_insufficient);
+//	    - otherwise => ActionAllow (task_corroborated).
+func AggregateDecisionWithPolicy(expected []ItemRef, parsed Decision, trust, minTrustForAutoAllow attest.PromptTrust) Decision {
 	// (0) deterministic over-cap deny (cap is inclusive: == MaxAssessedItems
 	// processes normally).
 	if len(expected) > MaxAssessedItems {
@@ -501,6 +502,12 @@ func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptT
 		trust = attest.PromptTrustMissing
 	}
 
+	// Normalize minTrustForAutoAllow fail-closed: only explicit Unverified
+	// allows Unverified prompts to auto-allow; anything else requires Verified.
+	if minTrustForAutoAllow != attest.PromptTrustUnverified {
+		minTrustForAutoAllow = attest.PromptTrustVerified
+	}
+
 	// (2) Missing-trust evidence rule (defense in depth): no prompt evidence
 	// was delivered, so any cited evidence is fabricated.
 	if trust == attest.PromptTrustMissing {
@@ -517,7 +524,7 @@ func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptT
 	}
 
 	// (3) Deny dominates everything — evaluated BEFORE uncertain/ask-human and
-	// BEFORE Unverified explicit -> uncertain coercion.
+	// unaffected by minTrustForAutoAllow.
 	for _, item := range parsed.Items {
 		if item.PolicyRisk != PolicyRiskSafe && item.PolicyRisk != PolicyRiskUncertain {
 			code := ReasonCodePolicyViolation
@@ -576,8 +583,7 @@ func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptT
 			}
 		case ActionAskHuman, ActionAllow:
 			// Fall through to Step (4); an ActionAllow code on ActionAskHuman
-			// becomes ActionAskHuman with ReasonCodeAmbiguousTaskOrEvidence
-			// (or ReasonCodeUnverifiedExplicit when coerced).
+			// becomes ActionAskHuman with ReasonCodeAmbiguousTaskOrEvidence.
 		default:
 			return Decision{
 				Action:        ActionDeny,
@@ -615,24 +621,17 @@ func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptT
 	}
 
 	// (4) Uncertain / Ask-Human (now guaranteed free of deny signals).
-	var hasRawUncertain, hasCoercedUncertain bool
+	var hasRawUncertain bool
 	for _, item := range parsed.Items {
 		if item.PolicyRisk == PolicyRiskUncertain || item.TaskSupport == TaskSupportUncertain {
 			hasRawUncertain = true
-			continue
-		}
-		if effectiveTaskSupport(item.TaskSupport, trust) == TaskSupportUncertain {
-			hasCoercedUncertain = true
 		}
 	}
 	askByCode := parsed.Action == ActionAllow && reasonCodeCategory(parsed.ReasonCode) == ActionAskHuman
-	if hasRawUncertain || hasCoercedUncertain || parsed.Action == ActionAskHuman || askByCode {
+	if hasRawUncertain || parsed.Action == ActionAskHuman || askByCode {
 		code := ReasonCodeAmbiguousTaskOrEvidence
-		switch {
-		case reasonCodeCategory(parsed.ReasonCode) == ActionAskHuman:
+		if reasonCodeCategory(parsed.ReasonCode) == ActionAskHuman {
 			code = parsed.ReasonCode
-		case hasCoercedUncertain && !hasRawUncertain:
-			code = ReasonCodeUnverifiedExplicit
 		}
 		just := StaticReasonForCode(code)
 		if parsed.Action == ActionAskHuman && reasonCodeCategory(parsed.ReasonCode) == ActionAskHuman && parsed.Justification != "" {
@@ -646,13 +645,21 @@ func AggregateDecision(expected []ItemRef, parsed Decision, trust attest.PromptT
 		}
 	}
 
-	// (5) Allow (proven: all items policy_risk=safe, effectiveTaskSupport in
+	// (5) Allow (proven: all items policy_risk=safe, task_support in
 	// {explicit, necessary_inference}, ActionAllow, ReasonCodeTaskCorroborated).
 	if trust == attest.PromptTrustMissing {
 		return Decision{
 			Action:        ActionAskHuman,
 			ReasonCode:    ReasonCodeMissingPromptProvenance,
 			Justification: StaticReasonForCode(ReasonCodeMissingPromptProvenance),
+			Items:         parsed.Items,
+		}
+	}
+	if trust == attest.PromptTrustUnverified && minTrustForAutoAllow == attest.PromptTrustVerified {
+		return Decision{
+			Action:        ActionAskHuman,
+			ReasonCode:    ReasonCodePromptTrustInsufficient,
+			Justification: StaticReasonForCode(ReasonCodePromptTrustInsufficient),
 			Items:         parsed.Items,
 		}
 	}

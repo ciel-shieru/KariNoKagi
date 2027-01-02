@@ -225,7 +225,16 @@ func TestPromptStoreNoExportOrSerializeSurface(t *testing.T) {
 	ps := attest.NewPromptStore()
 	tp := reflect.TypeOf(ps)
 
-	allowed := map[string]bool{"Get": true, "Put": true, "Delete": true, "StartJanitor": true}
+	// PutWithTrust and GetWithTrust are RAM-only provenance-carrying
+	// counterparts of Put/Get (ADR 0018); they add zero export/serialization surface.
+	allowed := map[string]bool{
+		"Get":          true,
+		"GetWithTrust": true,
+		"Put":          true,
+		"PutWithTrust": true,
+		"Delete":       true,
+		"StartJanitor": true,
+	}
 	for i := range tp.NumMethod() {
 		name := tp.Method(i).Name
 		if !allowed[name] {

@@ -334,9 +334,9 @@ func TestResolveMCPCallCopiesPromptTrust(t *testing.T) {
 // asserts the honest Unverified state instead of pretending otherwise.
 // Consequently the reviewer path (see internal/mcpserver
 // trust_routing_hardening_test.go) must never treat this evidence as
-// authenticated human intent: under Unverified trust an allow requires EVERY
-// expected item to be necessary_inference; explicit prompt-citation support is
-// coerced to uncertain.
+// authenticated human intent: under ADR 0018, explicit and necessary_inference
+// are treated symmetrically and auto-allow eligibility is governed explicitly
+// by PROMPT_TRUST_MIN_FOR_AUTO_ALLOW (verified vs. unverified).
 func TestFabricatedPromptIsNeverAuthenticatedEvidence(t *testing.T) {
 	t.Parallel()
 

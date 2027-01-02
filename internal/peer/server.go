@@ -64,21 +64,25 @@ type InspectHashResponse struct {
 
 // PromptResponse is the JSON wire payload returned for GET /internal/v1/peer/prompt/{narUID}.
 type PromptResponse struct {
-	Prompt string `json:"prompt"`
+	Prompt      string             `json:"prompt"`
+	PromptTrust attest.PromptTrust `json:"prompt_trust,omitempty"`
 }
 
-// LogValue implements slog.LogValuer and redacts Prompt.
+// LogValue implements slog.LogValuer and redacts Prompt while emitting non-secret PromptTrust.
 func (p PromptResponse) LogValue() slog.Value {
 	val := ""
 	if p.Prompt != "" {
 		val = logging.RedactedValue
 	}
-	return slog.GroupValue(slog.String("prompt", val))
+	return slog.GroupValue(
+		slog.String("prompt", val),
+		slog.String("prompt_trust", string(p.PromptTrust)),
+	)
 }
 
 // String implements fmt.Stringer with Prompt redacted.
 func (p PromptResponse) String() string {
-	return fmt.Sprintf("PromptResponse{prompt=%s}", logging.RedactedValue)
+	return fmt.Sprintf("PromptResponse{prompt=%s prompt_trust=%s}", logging.RedactedValue, p.PromptTrust)
 }
 
 // GoString implements fmt.GoStringer so %#v formatting never leaks Prompt.
@@ -311,12 +315,12 @@ func (s *Server) handleGetPrompt(w http.ResponseWriter, r *http.Request) {
 		writePeerError(w, http.StatusBadRequest, errCodeBadRequest, "invalid narUID")
 		return
 	}
-	prompt, ok := s.promptStore.Get(types.UID(uid))
+	prompt, trust, ok := s.promptStore.GetWithTrust(types.UID(uid))
 	if !ok {
 		writePeerError(w, http.StatusNotFound, errCodeNotFound, "prompt not found")
 		return
 	}
-	writePeerJSON(w, http.StatusOK, PromptResponse{Prompt: prompt})
+	writePeerJSON(w, http.StatusOK, PromptResponse{Prompt: prompt, PromptTrust: trust})
 }
 
 func (s *Server) handleDeletePrompt(w http.ResponseWriter, r *http.Request) {

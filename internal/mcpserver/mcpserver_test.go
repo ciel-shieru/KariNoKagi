@@ -339,7 +339,7 @@ func TestNewServerValidation(t *testing.T) {
 			deps: Dependencies{
 				Config: newTestConfig(t, func(c *config.Config) {
 					c.ReviewMode = config.ReviewModeLLM
-					c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+					c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 					c.LLMModel = "test-model"
 					// P8: REVIEW_MODE=llm requires a human notifier at Validate; this
 					// subtest targets the missing-LLMReviewer rejection, not notifier
@@ -591,7 +591,7 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 
 		cfg := newTestConfig(t, func(c *config.Config) {
 			c.ReviewMode = config.ReviewModeLLM
-			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+			c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
 			c.ValidityMode = config.ValidityModeTTL
 			c.MaxGrantTTL = 30 * time.Minute
@@ -723,7 +723,7 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 	t.Run("llm deny records Denied CR", func(t *testing.T) {
 		cfg := newTestConfig(t, func(c *config.Config) {
 			c.ReviewMode = config.ReviewModeLLM
-			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+			c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
 			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
@@ -790,7 +790,7 @@ func TestRequestNetworkAccessLLMAllowDenyAndAskHuman(t *testing.T) {
 
 		cfg := newTestConfig(t, func(c *config.Config) {
 			c.ReviewMode = config.ReviewModeLLM
-			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+			c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
 			c.ReviewTimeout = 3 * time.Second
 			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
@@ -1452,7 +1452,7 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 	t.Run("fails closed when PolicyApplied times out", func(t *testing.T) {
 		cfg := newTestConfig(t, func(c *config.Config) {
 			c.ReviewMode = config.ReviewModeLLM
-			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+			c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
 			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
@@ -1500,7 +1500,7 @@ func TestLLMAllowFailClosedWhenPolicyNeverAppliedAndTurnCeiling(t *testing.T) {
 	t.Run("turn validity mode uses MAX_GRANT_TTL crash-safety ceiling", func(t *testing.T) {
 		cfg := newTestConfig(t, func(c *config.Config) {
 			c.ReviewMode = config.ReviewModeLLM
-			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+			c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
 			c.ValidityMode = config.ValidityModeTurn
 			c.DefaultGrantTTL = 5 * time.Minute
@@ -1932,7 +1932,7 @@ func TestStatusUpdateFailureDeletesLeakedEmptyPhaseCR(t *testing.T) {
 	t.Run("handleLLMAllow cleans up empty-phase CR on Status.Update failure", func(t *testing.T) {
 		cfg := newTestConfig(t, func(c *config.Config) {
 			c.ReviewMode = config.ReviewModeLLM
-			c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+			c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 			c.LLMModel = "test-model"
 			c.WebhookURL = "https://hooks.example.test/karinokagi" // P8-stable Validate: llm mode requires a human notifier
 		})
@@ -2136,7 +2136,7 @@ func TestLLMAmbiguousDecisionNeverApproves(t *testing.T) {
 		t.Run(fmt.Sprintf("unknown action %q", bogus), func(t *testing.T) {
 			cfg := newTestConfig(t, func(c *config.Config) {
 				c.ReviewMode = config.ReviewModeLLM
-				c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+				c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 				c.LLMModel = "test-model"
 				// Notifier present purely so Validate() survives Phase P2 startup
 				// hardening; mcpserver never consults the notifier.
@@ -2192,7 +2192,7 @@ func TestInvalidRequestDeniedEvenIfLLMWouldAllow(t *testing.T) {
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	cfg := newTestConfig(t, func(c *config.Config) {
 		c.ReviewMode = config.ReviewModeLLM
-		c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+		c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 		c.LLMModel = "test-model"
 		c.WebhookURL = "https://hooks.example.test/karinokagi" // P2-stable Validate; unused by mcpserver
 	})
@@ -2253,6 +2253,7 @@ func TestLLMErrorFallbackAskHumanWithoutNotifierDenies(t *testing.T) {
 	cfg := newTestConfig(t, func(c *config.Config) {
 		c.ReviewMode = config.ReviewModeLLM
 		c.LLMBaseURL = upstream.URL + "/v1"
+		c.LLMAllowInsecureHTTP = true
 		c.LLMModel = "test-model"
 		c.LLMErrorFallback = config.LLMErrorFallbackAskHuman
 		c.LLMTimeout = 2 * time.Second
@@ -2325,7 +2326,7 @@ func TestLLMAskHumanWithoutNotifierFailsClosed(t *testing.T) {
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	cfg := newTestConfig(t, func(c *config.Config) {
 		c.ReviewMode = config.ReviewModeLLM
-		c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+		c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 		c.LLMModel = "test-model"
 		c.ReviewTimeout = 300 * time.Millisecond
 		// Validate with a notifier so the setup survives Phase P2 startup
@@ -2400,7 +2401,7 @@ func TestLLMAllowApprovesExactValidatedNAR(t *testing.T) {
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	cfg := newTestConfig(t, func(c *config.Config) {
 		c.ReviewMode = config.ReviewModeLLM
-		c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+		c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 		c.LLMModel = "test-model"
 		c.ValidityMode = config.ValidityModeTTL
 		c.DefaultGrantTTL = 15 * time.Minute
@@ -2535,7 +2536,7 @@ func TestLLMGrantExpiryClampTable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := newTestConfig(t, func(c *config.Config) {
 				c.ReviewMode = config.ReviewModeLLM
-				c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+				c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 				c.LLMModel = "test-model"
 				c.ValidityMode = tc.validity
 				c.DefaultGrantTTL = tc.defaultTTL
@@ -2620,7 +2621,7 @@ func TestRequestArgumentAmbiguityFailsClosed(t *testing.T) {
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	cfg := newTestConfig(t, func(c *config.Config) {
 		c.ReviewMode = config.ReviewModeLLM
-		c.LLMBaseURL = "http://127.0.0.1:8000/v1"
+		c.LLMBaseURL = "https://127.0.0.1:8000/v1"
 		c.LLMModel = "test-model"
 		c.WebhookURL = "https://hooks.example.test/karinokagi" // P2-stable Validate; unused by mcpserver
 	})

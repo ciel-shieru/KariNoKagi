@@ -206,19 +206,19 @@ sequenceDiagram
 
     Note over RepB: decodeStrictJSONObject (case-sensitive, no dup keys)<br/>Populate SourcePod EXCLUSIVELY from VerifiedCaller<br/>Stage 1 precedence (FQDN on kubernetes backend) -> ParseDuration -> Validator.Validate (Stages 1–5 incl. DryRunAll)
 
-    Note over RepB: REVIEW_MODE=llm (ADR 0017): server derives sorted expected items (llm.BuildExpectedItems, short IDs item-1..item-N<br/>with human.FormatLabelSelector descriptions; empty or > MaxAssessedItems=128 => deterministic static deny)<br/>BEFORE calling the LLM. Single justification-free pass (NAR.Spec.Justification NEVER enters the LLM prompt).<br/>Strict OpenAI envelopes + mandatory 4-key jsonstrict contract {action, reason_code, justification, items} +<br/>unconditional evidence-excerpt integrity. mcpserver rejects nil items, re-runs ActionDeny-dominates<br/>llm.AggregateDecision (orthogonal task_support/policy_risk; ADR 0016 §3 Unverified coercion preserved after deny),<br/>and persists/emits ONLY StaticReasonForCode(decision.ReasonCode) to CRs, alerts, and tool results.
+    Note over RepB: REVIEW_MODE=llm (ADR 0017, ADR 0018): server derives sorted expected items (llm.BuildExpectedItems, short IDs item-1..item-N<br/>with human.FormatLabelSelector descriptions; empty or > MaxAssessedItems=128 => deterministic static deny)<br/>BEFORE calling the LLM. Single justification-free pass (NAR.Spec.Justification NEVER enters the LLM prompt).<br/>Strict OpenAI envelopes + mandatory 4-key jsonstrict contract {action, reason_code, justification, items} +<br/>unconditional evidence-excerpt integrity. mcpserver rejects nil items, re-runs ActionDeny-dominates<br/>llm.AggregateDecisionWithPolicy (symmetric explicit/necessary_inference under Unverified governed by<br/>PROMPT_TRUST_MIN_FOR_AUTO_ALLOW; Missing always vetoed), enforces deterministic REQUIRE_HUMAN_* gates on<br/>ActionAllow (operator_policy_requires_human; denials stay denied), and persists/emits ONLY<br/>StaticReasonForCode(decision.ReasonCode) to CRs, alerts, and tool results.
 
-    alt REVIEW_MODE=llm -> ActionAllow (prompt trust permits)
+    alt REVIEW_MODE=llm -> ActionAllow (prompt trust & REQUIRE_HUMAN_* gates permit)
         RepB->>K8s: Create NAR (empty status) -> Status().Update(Approved, GrantedAt, ExpiresAt)
-    else REVIEW_MODE=alert OR LLM ActionAskHuman (or trust/support coercion)
-        Note over RepB: GUARDS: HumanEscalationAvailable=false OR empty prompt => static deny<br/>BEFORE any NAR creation (no notification black hole, no evidence-less review).<br/>RACE-FREE 3-STEP ORDERING:<br/>1. Create NAR (empty Status.Phase -> gets nar.UID)<br/>2. promptStore.Put(nar.UID, userPrompt, ReviewTimeout+1m) — capacity failure<br/>(ErrPromptStoreCapacity, purge-then-fail) => remove the untransitioned NAR +<br/>static deny; live evidence is NEVER evicted<br/>3. Status().Update(PendingReview)
-        RepB->>K8s: Create NAR -> PromptStore.Put -> Status().Update(PendingReview)
+    else REVIEW_MODE=alert OR LLM ActionAskHuman (or prompt_trust_insufficient / operator_policy_requires_human)
+        Note over RepB: GUARDS: HumanEscalationAvailable=false OR !attest.HasVisiblePromptContent(userPrompt) => static deny<br/>BEFORE any NAR creation (no notification black hole, no evidence-less review).<br/>RACE-FREE 3-STEP ORDERING:<br/>1. Create NAR (empty Status.Phase -> gets nar.UID)<br/>2. promptStore.PutWithTrust(nar.UID, userPrompt, promptTrust, ReviewTimeout+1m) — capacity failure<br/>(ErrPromptStoreCapacity, purge-then-fail) => remove the untransitioned NAR +<br/>static deny; live evidence is NEVER evicted<br/>3. Status().Update(PendingReview)
+        RepB->>K8s: Create NAR -> PromptStore.PutWithTrust -> Status().Update(PendingReview)
         K8s-->>Leader: Watch event (PendingReview, NotifiedAt == nil)
         Leader->>K8s: Generate 256-bit token -> Status().Update(CallbackTokenHash) FIRST
         Leader->>Rev: NotifyAll (webhook, ntfy, matrix, discord, telegram, pushover; ZERO user_prompt)
         Leader->>K8s: Status().Update(NotifiedAt) with Conflict-retry loop
-        Rev->>RepB: GET /review/{ns}/{name}?token=... (optional HTML card)
-        RepB->>RepA: FetchPrompt(nar.UID) over :8444 (RAM-only, if not local)
+        Rev->>RepB: GET /review/{ns}/{name}?token=... (optional HTML card; honest provenance heading)
+        RepB->>RepA: FetchPromptWithTrust(nar.UID) over :8444 (RAM-only, prompt_trust omitempty, if not local)
         Rev->>RepB: POST /decide OR interactive Discord/Telegram/Matrix action
         Note over RepB: Coordinator: VerifyCallbackToken (constant-time first)<br/>Atomic PendingReview -> Approved/Denied, clear CallbackTokenHash<br/>DecisionObserver: concurrent DeletePromptAll + UpdateAll
         RepB->>K8s: Status().Update(Approved/Denied)

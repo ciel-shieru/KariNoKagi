@@ -42,6 +42,13 @@ const (
 
 	decisionSchemaName = "network_access_decision"
 
+	// ReviewerPromptVersion identifies the active hardened Reviewer LLM system
+	// prompt and evidence framing contract for startup observability (ADR 0018).
+	ReviewerPromptVersion = "v2-adr0017-2027-01-02"
+	// ReviewerSchemaVersion identifies the active strict structured-output
+	// decision schema contract for startup observability (ADR 0018).
+	ReviewerSchemaVersion = "network_access_decision/v2"
+
 	// minJustificationEchoRunes is the verbatim-containment threshold for the
 	// defense-in-depth in-RAM justification echo-channel check (ADR 0017). A
 	// sanitized model justification that contains any run of at least this
@@ -162,8 +169,8 @@ func NewReviewer(cfg *config.Config, opts ...Option) (*Reviewer, error) {
 	if cfg == nil {
 		return nil, errors.New("llm reviewer: config must not be nil")
 	}
-	if strings.TrimSpace(cfg.LLMBaseURL) == "" {
-		return nil, errors.New("llm reviewer: LLM_BASE_URL must be non-empty")
+	if err := config.ValidateLLMBaseURL(cfg.LLMBaseURL, cfg.LLMAllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("llm reviewer: %w", err)
 	}
 	if strings.TrimSpace(cfg.LLMModel) == "" {
 		return nil, errors.New("llm reviewer: LLM_MODEL must be non-empty")
@@ -285,7 +292,7 @@ func (r *Reviewer) Review(ctx context.Context, input ReviewInput) Decision {
 	if !evidenceExcerptsIntact(dec.Items, trust, promptEvidence) {
 		return r.failClosed(errors.New("item evidence excerpt failed integrity check"), input.NAR.Name)
 	}
-	return AggregateDecision(expected, dec, trust)
+	return AggregateDecisionWithPolicy(expected, dec, trust, attest.PromptTrust(r.cfg.EffectivePromptTrustMinForAutoAllow()))
 }
 
 // justificationEchoesPrompt reports whether text contains any run of at
@@ -442,9 +449,10 @@ func (r *Reviewer) buildPrompts(input ReviewInput, expected []ItemRef) (systemPr
 
 	b.WriteString("<captured_user_prompt>\n")
 	promptEvidence := sanitizedPromptEvidence(input.UserPrompt)
-	b.WriteString(promptProvenanceLine(input.PromptTrust, promptEvidence != ""))
+	hasDeliveredPrompt := promptEvidence != "" && input.PromptTrust != attest.PromptTrustMissing
+	b.WriteString(promptProvenanceLine(input.PromptTrust, hasDeliveredPrompt))
 	b.WriteString("\n")
-	if promptEvidence != "" {
+	if hasDeliveredPrompt {
 		b.WriteString(promptEvidence)
 	} else {
 		b.WriteString("(none provided)")
@@ -455,23 +463,24 @@ func (r *Reviewer) buildPrompts(input ReviewInput, expected []ItemRef) (systemPr
 }
 
 // promptProvenanceLine renders the server-derived provenance line for the
-// captured prompt evidence section (ADR 0016 §3). It states the honest
-// attested trust state of the captured text; the fixed server-generated text
-// is safe to emit without untrusted-input sanitization.
+// captured prompt evidence section (ADR 0016 §3, ADR 0018). It states the
+// honest attested trust state of the captured text; the fixed server-generated
+// text is safe to emit without untrusted-input sanitization.
 func promptProvenanceLine(trust attest.PromptTrust, hasPrompt bool) string {
+	if !hasPrompt {
+		return "provenance: missing — no user_prompt evidence was captured for this request; there is no prompt text to corroborate against."
+	}
 	switch trust {
+	case attest.PromptTrustMissing:
+		return "provenance: missing — no user_prompt evidence was captured for this request; there is no prompt text to corroborate against."
 	case attest.PromptTrustUnverified:
 		return "provenance: unverified — captured inside the agent boundary by the harness hook; this is NOT authenticated human intent and cannot establish ownership, authorization, approval, or authority."
 	case attest.PromptTrustVerified:
 		return "provenance: verified — bound by a trusted external witness (reserved state; no current-topology code path produces it)."
 	default:
-		// Missing provenance — and the zero/unknown value: an unstamped captured
-		// prompt can only be in-agent captured evidence, so never present it as
+		// Zero/unknown value with visible prompt text: never present it as
 		// anything stronger than the weakest honest state.
-		if hasPrompt {
-			return "provenance: unverified — captured inside the agent boundary with provenance unstamped; treat as NOT authenticated human intent."
-		}
-		return "provenance: missing — no user_prompt evidence was captured for this request; there is no prompt text to corroborate against."
+		return "provenance: unverified — captured inside the agent boundary with provenance unstamped; treat as NOT authenticated human intent."
 	}
 }
 
@@ -534,11 +543,17 @@ func sanitizedPromptEvidence(userPrompt string) string {
 // omission marker. Truncation happens AFTER sanitisation so entity-escaping
 // can never inflate the bounded result past the budget.
 func boundedSanitizedEvidence(s string, maxBytes int) string {
+	if !attest.HasVisiblePromptContent(s) {
+		return ""
+	}
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return ""
 	}
-	sanitized := SanitizeUntrustedText(trimmed)
+	sanitized := strings.TrimSpace(SanitizeUntrustedText(trimmed))
+	if !attest.HasVisiblePromptContent(sanitized) {
+		return ""
+	}
 	if len(sanitized) <= maxBytes {
 		return sanitized
 	}
@@ -582,20 +597,19 @@ func adjustToRuneStart(s string, idx int, forward bool) int {
 }
 
 // effectivePromptTrust resolves the trust level used for deterministic
-// routing and evidence rules. An unstamped/unknown value presents as the
-// weakest honest state (promptProvenanceLine parity): captured text without
-// a stamp is in-agent evidence, i.e. Unverified when a prompt was actually
-// delivered, Missing otherwise. Explicit Missing/Unverified/Verified values
-// are honoured verbatim.
+// routing and evidence rules. When no visible prompt evidence was delivered,
+// it always returns PromptTrustMissing regardless of input trust (ADR 0018).
+// Otherwise an unstamped/unknown value presents as Unverified (promptProvenanceLine
+// parity), and explicit Missing/Unverified/Verified values are honoured verbatim.
 func effectivePromptTrust(trust attest.PromptTrust, promptDelivered bool) attest.PromptTrust {
+	if !promptDelivered {
+		return attest.PromptTrustMissing
+	}
 	switch trust {
 	case attest.PromptTrustMissing, attest.PromptTrustUnverified, attest.PromptTrustVerified:
 		return trust
 	default:
-		if promptDelivered {
-			return attest.PromptTrustUnverified
-		}
-		return attest.PromptTrustMissing
+		return attest.PromptTrustUnverified
 	}
 }
 

@@ -29,7 +29,8 @@ const (
 	// PromptTrustMissing: no user_prompt evidence (absent or explicitly empty).
 	// Never allow-routable (ADR 0016 §3).
 	PromptTrustMissing = attest.PromptTrustMissing
-	// PromptTrustUnverified: in-agent captured evidence of a claimed task.
+	// PromptTrustUnverified: in-agent captured evidence of a claimed task;
+	// auto-allow eligibility is governed by PROMPT_TRUST_MIN_FOR_AUTO_ALLOW (ADR 0018).
 	PromptTrustUnverified = attest.PromptTrustUnverified
 	// PromptTrustVerified: RESERVED for a future trusted-witness architecture;
 	// no current-topology code path produces it.

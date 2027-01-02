@@ -232,8 +232,8 @@ func TestE2E_AdmissionVAPAndCrossReplicaHumanAlertFlow_Cilium(t *testing.T) {
 	if got := cardResp.Header.Get("Cache-Control"); got != "no-store" {
 		t.Errorf("Cache-Control = %q, want no-store", got)
 	}
-	if !strings.Contains(cardHTML, "Verified User Prompt") || !strings.Contains(cardHTML, userPrompt) {
-		t.Errorf("expected HTML review card on Replica A to render cross-replica verified user_prompt")
+	if !strings.Contains(cardHTML, "Captured User Prompt (Unverified — In-Pod Hook)") || !strings.Contains(cardHTML, userPrompt) {
+		t.Errorf("expected HTML review card on Replica A to render cross-replica unverified captured user_prompt")
 	}
 
 	// 5. Human submits POST /api/v1/reviews/{ns}/{nar}/decide on Replica A (action=allow).
@@ -400,6 +400,7 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMAPIMode = config.LLMAPIModeChatCompletions
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 				cfg.LLMModel = "e2e-reviewer-v1"
 				cfg.ValidityMode = config.ValidityModeTTL
@@ -559,6 +560,7 @@ func TestE2E_LLMAutoReviewerAndDiscordEscalation_CNP(t *testing.T) {
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMAPIMode = config.LLMAPIModeResponses
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 				cfg.LLMModel = "e2e-responses-v1"
 				cfg.ValidityMode = config.ValidityModeTTL
@@ -757,6 +759,7 @@ func TestE2E_DeterministicValidationGuardrailsAndCGNAT_Kubernetes(t *testing.T) 
 			cfg.ReviewMode = config.ReviewModeLLM
 			cfg.LLMAPIMode = config.LLMAPIModeChatCompletions
 			cfg.LLMBaseURL = mockLLM.BaseURL()
+			cfg.LLMAllowInsecureHTTP = true
 			cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 			cfg.LLMModel = "e2e-guardrail-v1"
 			cfg.ValidityMode = config.ValidityModeTTL
@@ -921,6 +924,7 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 				cfg.NetworkPolicyKind = config.PolicyKindKubernetes
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret("sk-turn-secret")
 				cfg.LLMModel = "e2e-turn"
 				cfg.ValidityMode = config.ValidityModeTurn
@@ -971,6 +975,7 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 				cfg.NetworkPolicyKind = config.PolicyKindKubernetes
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret("sk-sess-secret")
 				cfg.LLMModel = "e2e-session"
 				cfg.ValidityMode = config.ValidityModeSession
@@ -1011,6 +1016,7 @@ func TestE2E_ValidityModesSiblingIsolationRevokeTimeoutAndAuditGC(t *testing.T) 
 				cfg.NetworkPolicyKind = config.PolicyKindKubernetes
 				cfg.ReviewMode = config.ReviewModeLLM
 				cfg.LLMBaseURL = mockLLM.BaseURL()
+				cfg.LLMAllowInsecureHTTP = true
 				cfg.LLMAPIKey = logging.NewSecret("sk-ttl-secret")
 				cfg.LLMModel = "e2e-ttl"
 				cfg.ValidityMode = config.ValidityModeTTL
@@ -1168,6 +1174,7 @@ func TestE2E_HarnessHookScriptCrossReplicaIntegration(t *testing.T) {
 			cfg.NetworkPolicyKind = config.PolicyKindCilium
 			cfg.ReviewMode = config.ReviewModeLLM
 			cfg.LLMBaseURL = mockLLM.BaseURL()
+			cfg.LLMAllowInsecureHTTP = true
 			cfg.LLMAPIKey = logging.NewSecret(llmAPIKey)
 			cfg.LLMModel = "e2e-hook-v1"
 			cfg.ValidityMode = config.ValidityModeTurn
