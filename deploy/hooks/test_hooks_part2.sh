@@ -117,28 +117,30 @@ p2_suite_exact_field_capture() {
 #       ("prompt") from UserPromptSubmit payloads; the assistant-ish `.message`
 #       and unproven `.input.prompt` fallbacks are removed, and an absent or
 #       non-string field exits 2 with nothing staged.
-#   (b) opencode-plugin.ts no longer falls back to output.message.text / parts
-#       text (assistant/author output fields in the supported plugin API) and
-#       never stages "" — it accepts only explicitly supplied human input
-#       fields and THROWS (fail closed) when none is present.
+#   (b) opencode-plugin.ts (H4c) NEVER consults output.message.text, rejects
+#       non-"user" roles and synthetic/ignored/empty parts, and THROWS
+#       (fail closed, never staging "") when neither explicit human input
+#       (input.prompt / input.text) nor valid stock OpenCode UserMessage
+#       (role === "user") human text parts are present.
 # Both fail closed instead of attesting assistant output.
 # ---------------------------------------------------------------------------
 p2_suite_no_assistant_output_fallback() {
   # (a) Shared hook: payload whose only prompt-like field is `.message`.
-  local sid="p2_msgfallback" pf="${PROMPT_DIR}/p2_msgfallback.prompt"
-  rm -f "$pf"
-  local rc=0
-  jq -n --arg sid "$sid" '{session_id: $sid, message: "ASSISTANT_OUTPUT_MARKER"}' \
-    | "$HOOK" prompt-submit >/dev/null 2>&1 || rc=$?
-  if [[ -f "$pf" ]] && grep -q "ASSISTANT_OUTPUT_MARKER" "$pf"; then
-    p2_die "hook staged assistant-ish .message content as the user prompt (rc=${rc})"
-  fi
-  rm -f "$pf"
+  local sid="p2_msgfallback" pf="${PROMPT_DIR}/p2_msgfallback.prompt" tm="${PROMPT_DIR}/p2_msgfallback.turn"
+  rm -f "$pf" "$tm"
+  local rc=0 err=""
+  err="$(jq -n --arg sid "$sid" '{session_id: $sid, message: "ASSISTANT_OUTPUT_MARKER"}' \
+    | "$HOOK" prompt-submit 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "hook did not fail closed with rc=2 on .message-only payload (rc=${rc})"
+  [[ "$err" == *"missing or non-string user prompt"* ]] || p2_die "unexpected stderr for .message-only payload: ${err}"
+  [[ ! -e "$pf" ]] || p2_die "hook staged prompt file on .message-only payload"
+  [[ ! -e "$tm" ]] || p2_die "hook created turn marker on .message-only payload"
 
   # (b) OpenCode plugin: chat.message with ONLY output/assistant fields must
-  # not stage assistant text; a payload with no human field at all must not
-  # silently stage "".
+  # fail closed (throw) and must not stage assistant text; a payload with no
+  # human field at all must fail closed and never silently stage "".
   local oc_dir="${TEST_TMP}/p2_opencode_prompts"
+  rm -rf "$oc_dir"
   mkdir -m 0700 "$oc_dir"
   p2_reset_server
   local node_rc=0
@@ -152,9 +154,8 @@ const [pluginPath, promptDir] = process.argv.slice(2);
 const mod = await import(pathToFileURL(pluginPath).href);
 const plugin = await mod.KariNoKagiPlugin();
 
-// Case 1: ONLY assistant/output fields present -> must fail closed (throw)
-// and must NOT stage that text (P11; strengthens the original no-staging
-// assertion with the fail-closed requirement).
+// Case 1: ONLY assistant/output fields present (no role: "user") -> must fail
+// closed (throw) and must NOT stage any file.
 const p1 = path.join(promptDir, "p2_oc_assist.prompt");
 await assert.rejects(
   () =>
@@ -164,14 +165,12 @@ await assert.rejects(
     ),
   /karinokagi/,
 );
-if (fs.existsSync(p1)) {
-  const body = fs.readFileSync(p1, "utf8");
-  assert.ok(
-    !body.includes("ASSISTANT_OUTPUT_MARKER") && !body.includes("PARTS_MARKER"),
-    "staged assistant/parts output as the user prompt",
-  );
-}
-fs.rmSync(p1, { force: true });
+assert.equal(fs.existsSync(p1), false, "staged prompt on non-user output");
+assert.equal(
+  fs.existsSync(path.join(promptDir, "p2_oc_assist.turn")),
+  false,
+  "created turn marker on non-user output",
+);
 
 // Case 2: no human field at all -> must fail closed (throw) and never
 // silently stage an empty prompt (P11).
@@ -338,43 +337,124 @@ p2_suite_malformed_fail_closed() {
 # distinct fail-closed paths.
 # ---------------------------------------------------------------------------
 p2_suite_empty_prompt_fail_closed() {
-  local sid="p2_empty" pf="${PROMPT_DIR}/p2_empty.prompt"
-  rm -f "$pf"
-  local rc=0
-  jq -n --arg sid "$sid" '{session_id: $sid, prompt: ""}' \
-    | "$HOOK" prompt-submit >/dev/null 2>&1 || rc=$?
-  if [[ -f "$pf" ]]; then
-    p2_die "empty prompt was silently staged (rc=${rc}); must fail closed or be marked unverified"
-  fi
+  local sid="p2_empty" pf="${PROMPT_DIR}/p2_empty.prompt" tm="${PROMPT_DIR}/p2_empty.turn"
+  rm -f "$pf" "$tm"
+  local rc=0 err=""
+  err="$(jq -n --arg sid "$sid" '{session_id: $sid, prompt: ""}' \
+    | "$HOOK" prompt-submit 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "empty prompt did not fail closed with rc=2 (rc=${rc})"
+  [[ "$err" == *"empty or whitespace-only"* ]] || p2_die "unexpected stderr for empty prompt: ${err}"
+  [[ ! -e "$pf" ]] || p2_die "empty prompt staged a prompt file"
+  [[ ! -e "$tm" ]] || p2_die "empty prompt created a turn marker"
+
+  # Whitespace-only prompt must also fail closed with rc=2 and stage nothing.
+  rc=0; err=""
+  err="$(jq -n --arg sid "$sid" '{session_id: $sid, prompt: "  \t\n "}' \
+    | "$HOOK" prompt-submit 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "whitespace-only prompt did not fail closed with rc=2 (rc=${rc})"
+  [[ "$err" == *"empty or whitespace-only"* ]] || p2_die "unexpected stderr for whitespace-only prompt: ${err}"
+  [[ ! -e "$pf" ]] || p2_die "whitespace-only prompt staged a prompt file"
+  [[ ! -e "$tm" ]] || p2_die "whitespace-only prompt created a turn marker"
 }
 
 # ---------------------------------------------------------------------------
-# Suite 7 — PLAN 3.2.7: oversized prompt bound (P11 FIXED).
+# Suite 7 — PLAN 3.2.7: oversized prompt bound & pre-tool-use re-validation
+# (H4a HARDENED).
 #
-# IMPLEMENTED BEHAVIOR (P11): KARINOKAGI_MAX_PROMPT_BYTES (default 65536,
-# matching the server's maxUserPromptBytes) is enforced in cmd_prompt_submit
-# BEFORE the prompt becomes the staged file: an oversized prompt exits 2 with
-# zero network calls, no staged file, and no leftover temp file (the transient
-# 0600 temp file is removed by the EXIT trap). A 128 KiB synthetic prompt is
-# rejected at staging.
+# Enforces KARINOKAGI_MAX_PROMPT_BYTES (default 65536) via stdin piping
+# (never CLI argv / MAX_ARG_STRLEN) at BOTH prompt-submit AND pre-tool-use:
+#   - 131,072-byte payload rejected with rc=2 and exact stderr details
+#   - Exact boundary: 65,536 bytes accepted; 65,537 bytes rejected with rc=2
+#   - Tampered 65,537-byte and whitespace-only staged files rejected at
+#     pre-tool-use with rc=2 and 0 network calls
+#   - Large (>128 KiB) tool_input succeeds without MAX_ARG_STRLEN failure
 # ---------------------------------------------------------------------------
 p2_suite_oversize_prompt() {
   p2_reset_server
-  local sid="p2_big" pf="${PROMPT_DIR}/p2_big.prompt"
-  rm -f "$pf"
-  local before rc=0 leftover big
+  local sid="p2_big" pf="${PROMPT_DIR}/p2_big.prompt" tm="${PROMPT_DIR}/p2_big.turn"
+  rm -f "$pf" "$tm"
+  local before rc=0 leftover err=""
   before="$(req_count)"
-  big="$(python3 -c 'import sys; sys.stdout.write("X" * 131072)')"
-  jq -n --arg sid "$sid" --arg p "$big" '{session_id: $sid, prompt: $p}' \
-    | "$HOOK" prompt-submit >/dev/null 2>&1 || rc=$?
-  if (( rc == 0 )); then
-    p2_die "oversized (128 KiB) prompt accepted at staging with exit 0"
-  fi
-  [[ ! -e "$pf" ]] || p2_die "oversized rejection left a staged file behind"
+
+  # (a) 131,072-byte prompt piped directly from Python (no jq --arg argv).
+  err="$(python3 -c 'import json, sys; print(json.dumps({"session_id": sys.argv[1], "prompt": "X" * int(sys.argv[2])}))' "$sid" 131072 \
+    | "$HOOK" prompt-submit 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "oversized (131072 B) prompt expected rc=2, got rc=${rc} (stderr=${err})"
+  [[ "$err" == *"KARINOKAGI_MAX_PROMPT_BYTES=65536"* && "$err" == *"131072 bytes"* ]] \
+    || p2_die "oversized stderr missing size diagnostic: ${err}"
+  [[ ! -e "$pf" ]] || p2_die "oversized rejection left a staged prompt file behind"
+  [[ ! -e "$tm" ]] || p2_die "oversized rejection left a turn marker behind"
   leftover="$(ls "${PROMPT_DIR}"/.tmp.* 2>/dev/null || true)"
   [[ -z "$leftover" ]] || p2_die "oversized rejection left temp file(s): ${leftover}"
   [[ "$(req_count)" == "$before" ]] || p2_die "oversized prompt triggered a network call"
-  rm -f "$pf"
+
+  # (b) Exact boundary: 65,536 bytes MUST succeed.
+  rc=0; err=""
+  err="$(python3 -c 'import json, sys; print(json.dumps({"session_id": sys.argv[1], "prompt": "A" * int(sys.argv[2])}))' "$sid" 65536 \
+    | "$HOOK" prompt-submit 2>&1 >/dev/null)" || rc=$?
+  (( rc == 0 )) || p2_die "exact-boundary 65536 B prompt failed (rc=${rc}, stderr=${err})"
+  [[ -f "$pf" ]] || p2_die "65536 B prompt did not stage file"
+  [[ "$(wc -c < "$pf" | tr -d '[:space:]')" == "65536" ]] || p2_die "65536 B staged file byte count mismatch"
+  [[ "$(stat -c '%a' "$pf")" == "600" ]] || p2_die "65536 B staged file mode != 600"
+  rm -f "$pf" "$tm"
+
+  # (c) Exact boundary + 1: 65,537 bytes MUST fail closed with rc=2.
+  rc=0; err=""
+  err="$(python3 -c 'import json, sys; print(json.dumps({"session_id": sys.argv[1], "prompt": "B" * int(sys.argv[2])}))' "$sid" 65537 \
+    | "$HOOK" prompt-submit 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "65537 B prompt expected rc=2, got rc=${rc}"
+  [[ "$err" == *"KARINOKAGI_MAX_PROMPT_BYTES=65536"* && "$err" == *"65537 bytes"* ]] \
+    || p2_die "65537 B stderr missing size diagnostic: ${err}"
+  [[ ! -e "$pf" ]] || p2_die "65537 B rejection left staged prompt"
+  [[ ! -e "$tm" ]] || p2_die "65537 B rejection left turn marker"
+  [[ "$(req_count)" == "$before" ]] || p2_die "65537 B prompt triggered a network call"
+
+  # (d) pre-tool-use re-validation: tampered 65,537-byte staged prompt rejected with 0 HTTP calls.
+  python3 -c 'import sys; sys.stdout.write("T" * 65537)' > "$pf"
+  chmod 0600 "$pf"
+  rc=0; err=""
+  err="$(jq -n --arg sid "$sid" '{session_id: $sid, tool_name: "request_network_access", tool_input: {}}' \
+    | "$HOOK" pre-tool-use --format=claude 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "pre-tool-use did not reject tampered 65537 B prompt (rc=${rc})"
+  [[ "$err" == *"KARINOKAGI_MAX_PROMPT_BYTES=65536"* && "$err" == *"65537 bytes"* ]] \
+    || p2_die "pre-tool-use tampered oversize stderr mismatch: ${err}"
+  [[ "$(req_count)" == "$before" ]] || p2_die "pre-tool-use tampered oversize prompt triggered a network call"
+
+  # (e) pre-tool-use re-validation: tampered whitespace-only staged prompt rejected with 0 HTTP calls.
+  printf '  \t\n ' > "$pf"
+  chmod 0600 "$pf"
+  rc=0; err=""
+  err="$(jq -n --arg sid "$sid" '{session_id: $sid, tool_name: "request_network_access", tool_input: {}}' \
+    | "$HOOK" pre-tool-use --format=claude 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "pre-tool-use did not reject tampered whitespace-only prompt (rc=${rc})"
+  [[ "$err" == *"empty or whitespace-only"* ]] \
+    || p2_die "pre-tool-use tampered whitespace stderr mismatch: ${err}"
+  [[ "$(req_count)" == "$before" ]] || p2_die "pre-tool-use tampered whitespace prompt triggered a network call"
+  rm -f "$pf" "$tm"
+
+  # (f) Large (>128 KiB) tool_input in pre-tool-use succeeds with zero MAX_ARG_STRLEN hazard.
+  jq -n --arg sid "$sid" '{session_id: $sid, prompt: "allow large tool input"}' \
+    | "$HOOK" prompt-submit >/dev/null || p2_die "staging for large tool_input failed"
+  local out=""
+  rc=0
+  out="$(python3 -c 'import json, sys; print(json.dumps({"session_id": sys.argv[1], "tool_name": "request_network_access", "tool_input": {"justification": "L" * 140000}}))' "$sid" \
+    | "$HOOK" pre-tool-use --format=claude)" || rc=$?
+  (( rc == 0 )) || p2_die "pre-tool-use failed on >128 KiB tool_input (rc=${rc})"
+  [[ "$(jq -r '.hookSpecificOutput.updatedInput._attestation_id' <<< "$out")" == "0123456789abcdef0123456789abcdef" ]] \
+    || p2_die "large tool_input output missing _attestation_id"
+  rm -f "$pf" "$tm"
+
+  # (g) Invalid / leading-zero KARINOKAGI_MAX_PROMPT_BYTES values fail closed with exit 2
+  #     (no bash octal arithmetic error on "08" or silent octal interpretation on "010").
+  local bad_max
+  for bad_max in "0" "08" "010" "-1" "abc"; do
+    rc=0; err=""
+    err="$(jq -n --arg sid "$sid" '{session_id: $sid, prompt: "hi"}' \
+      | KARINOKAGI_MAX_PROMPT_BYTES="$bad_max" "$HOOK" prompt-submit 2>&1 >/dev/null)" || rc=$?
+    (( rc == 2 )) || p2_die "invalid KARINOKAGI_MAX_PROMPT_BYTES=${bad_max} expected rc=2, got rc=${rc} (stderr=${err})"
+    [[ "$err" == *"invalid KARINOKAGI_MAX_PROMPT_BYTES"* ]] \
+      || p2_die "unexpected stderr for KARINOKAGI_MAX_PROMPT_BYTES=${bad_max}: ${err}"
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -556,6 +636,450 @@ p2_suite_missing_prompt_fail_closed_all_formats() {
   [[ "$before" == "$after" ]] || p2_die "missing staged prompt still attempted HTTP requests"
 }
 
+# ---------------------------------------------------------------------------
+# Suite 14 — H4b: @-keyed per-turn isolation, portable locking, and Hermes
+# optional turn_id (REGRESSION).
+# ---------------------------------------------------------------------------
+p2_suite_keyed_turns_and_locking() {
+  p2_reset_server
+  local sid="p2_keyed" pf1="${PROMPT_DIR}/p2_keyed@t1.prompt" pf2="${PROMPT_DIR}/p2_keyed@t2.prompt"
+  local pf_unkeyed="${PROMPT_DIR}/p2_keyed.prompt" tm_unkeyed="${PROMPT_DIR}/p2_keyed.turn"
+  rm -f "$pf1" "$pf2" "$pf_unkeyed" "$tm_unkeyed"
+
+  # (a) Concurrent keyed turns t1 & t2 do not overwrite each other.
+  jq -n --arg sid "$sid" '{session_id: $sid, turn_id: "t1", prompt: "KEYED_PROMPT_T1"}' \
+    | "$HOOK" prompt-submit >/dev/null || p2_die "keyed t1 staging failed"
+  jq -n --arg sid "$sid" '{session_id: $sid, messageID: "t2", prompt: "KEYED_PROMPT_T2"}' \
+    | "$HOOK" prompt-submit >/dev/null || p2_die "keyed t2 staging failed"
+  [[ -f "$pf1" && "$(cat "$pf1")" == "KEYED_PROMPT_T1" ]] || p2_die "t1 keyed prompt missing or corrupted"
+  [[ -f "$pf2" && "$(cat "$pf2")" == "KEYED_PROMPT_T2" ]] || p2_die "t2 keyed prompt missing or corrupted"
+  [[ "$(stat -c '%a' "$pf1")" == "600" && "$(stat -c '%a' "$pf2")" == "600" ]] || p2_die "keyed prompt mode != 600"
+  [[ ! -e "$pf_unkeyed" && ! -e "$tm_unkeyed" ]] || p2_die "keyed staging unexpectedly created unkeyed prompt/marker"
+
+  # (b) Matching turn_id / messageID attaches the exact turn's prompt.
+  local out="" req="" rc=0 err="" before=""
+  out="$(jq -n --arg sid "$sid" \
+    '{session_id: $sid, turn_id: "t1", tool_name: "request_network_access", tool_input: {justification: "for t1"}}' \
+    | "$HOOK" pre-tool-use --format=claude)" || rc=$?
+  (( rc == 0 )) || p2_die "keyed pre-tool-use t1 failed (rc=${rc})"
+  [[ "$(jq -r '.hookSpecificOutput.updatedInput._attestation_id' <<< "$out")" == "0123456789abcdef0123456789abcdef" ]] \
+    || p2_die "keyed t1 missing attestation_id"
+  req="$(last_req)"
+  [[ "$(jq -r '.body.user_prompt' <<< "$req")" == "KEYED_PROMPT_T1" ]] || p2_die "keyed t1 attached wrong prompt"
+
+  rc=0
+  out="$(jq -n --arg sid "$sid" \
+    '{session_id: $sid, messageID: "t2", tool_name: "request_network_access", tool_input: {justification: "for t2"}}' \
+    | "$HOOK" pre-tool-use --format=claude)" || rc=$?
+  (( rc == 0 )) || p2_die "keyed pre-tool-use t2 failed (rc=${rc})"
+  req="$(last_req)"
+  [[ "$(jq -r '.body.user_prompt' <<< "$req")" == "KEYED_PROMPT_T2" ]] || p2_die "keyed t2 attached wrong prompt"
+
+  # (c) Missing keyed turn_id fails closed with 0 network calls.
+  before="$(req_count)"
+  rc=0
+  jq -n --arg sid "$sid" \
+    '{session_id: $sid, turn_id: "t3", tool_name: "request_network_access", tool_input: {}}' \
+    | "$HOOK" pre-tool-use --format=claude >/dev/null 2>&1 || rc=$?
+  (( rc == 2 )) || p2_die "unknown turn_id t3 did not fail closed (rc=${rc})"
+  [[ "$(req_count)" == "$before" ]] || p2_die "unknown turn_id t3 triggered network call"
+
+  # (d) Unkeyed pre-tool-use with 2 active keyed turns fails closed (ambiguous).
+  before="$(req_count)"
+  rc=0; err=""
+  err="$(jq -n --arg sid "$sid" \
+    '{session_id: $sid, tool_name: "request_network_access", tool_input: {}}' \
+    | "$HOOK" pre-tool-use --format=claude 2>&1 >/dev/null)" || rc=$?
+  (( rc == 2 )) || p2_die "ambiguous unkeyed pre-tool-use did not fail closed (rc=${rc})"
+  [[ "$err" == *"ambiguous"* ]] || p2_die "ambiguous pre-tool-use stderr missing reason: ${err}"
+  [[ "$(req_count)" == "$before" ]] || p2_die "ambiguous unkeyed pre-tool-use triggered network call"
+
+  # (e) Unkeyed turn-end with 2 active keyed turns warns and leaves both intact.
+  err="$(jq -n --arg sid "$sid" '{session_id: $sid}' | "$HOOK" turn-end 2>&1 >/dev/null)" || p2_die "unkeyed turn-end with 2 keyed turns failed"
+  [[ "$err" == *"WARNING"* ]] || p2_die "unkeyed turn-end with 2 keyed turns did not warn: ${err}"
+  [[ -f "$pf1" && -f "$pf2" ]] || p2_die "unkeyed turn-end erased ambiguous keyed prompts"
+
+  # (f) Keyed turn-end for t1 removes ONLY t1, leaving t2 intact.
+  jq -n --arg sid "$sid" '{session_id: $sid, turn_id: "t1"}' | "$HOOK" turn-end >/dev/null || p2_die "keyed turn-end t1 failed"
+  [[ ! -e "$pf1" ]] || p2_die "keyed turn-end t1 did not remove t1 prompt"
+  [[ -f "$pf2" && "$(cat "$pf2")" == "KEYED_PROMPT_T2" ]] || p2_die "keyed turn-end t1 disturbed t2 prompt"
+
+  # (g) With only 1 keyed turn remaining, unkeyed pre-tool-use resolves it unambiguously
+  # and unkeyed turn-end shreds it.
+  rc=0
+  jq -n --arg sid "$sid" \
+    '{session_id: $sid, tool_name: "request_network_access", tool_input: {justification: "single remaining"}}' \
+    | "$HOOK" pre-tool-use --format=claude >/dev/null || rc=$?
+  (( rc == 0 )) || p2_die "unkeyed pre-tool-use with single keyed turn failed (rc=${rc})"
+  req="$(last_req)"
+  [[ "$(jq -r '.body.user_prompt' <<< "$req")" == "KEYED_PROMPT_T2" ]] || p2_die "single keyed turn attached wrong prompt"
+  jq -n --arg sid "$sid" '{session_id: $sid}' | "$HOOK" turn-end >/dev/null || p2_die "unkeyed turn-end for single keyed turn failed"
+  [[ ! -e "$pf2" ]] || p2_die "unkeyed turn-end did not remove single remaining keyed turn"
+
+  # (h) Invalid turn_id & session_id values (non-string, @, traversal, leading dot, whitespace, newline, NUL) fail closed.
+  local bad_json
+  for bad_json in \
+    '{"session_id":"p2_badtid","turn_id":123,"prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":false,"prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":[],"prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":"a@b","prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":"../evil","prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":"a/b","prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":"a..b","prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":".hidden","prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":"t 1","prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":"t1\n","prompt":"x"}' \
+    '{"session_id":"p2_badtid","turn_id":"t1\u0000","prompt":"x"}' \
+    '{"session_id":"p2_badsid\u0000","prompt":"x"}' \
+    '{"session_id":"p2_badsid\n","prompt":"x"}' \
+    '{"session_id":123,"prompt":"x"}'; do
+    rc=0
+    printf '%s\n' "$bad_json" | "$HOOK" prompt-submit >/dev/null 2>&1 || rc=$?
+    (( rc == 2 )) || p2_die "invalid turn_id/session_id payload accepted (rc=${rc}): ${bad_json}"
+  done
+
+  # (i) Dot-in-session_id collision immunity & session-end full @-keyed purge.
+  rm -f "${PROMPT_DIR}/foo@"*.prompt "${PROMPT_DIR}/foo.prompt" "${PROMPT_DIR}/foo.turn" \
+    "${PROMPT_DIR}/foo.bar.prompt" "${PROMPT_DIR}/foo.bar.turn"
+  jq -n '{session_id: "foo", turn_id: "bar", prompt: "FOO_BAR_KEYED"}' | "$HOOK" prompt-submit >/dev/null || p2_die "foo@bar stage failed"
+  jq -n '{session_id: "foo", turn_id: "baz", prompt: "FOO_BAZ_KEYED"}' | "$HOOK" prompt-submit >/dev/null || p2_die "foo@baz stage failed"
+  jq -n '{session_id: "foo.bar", prompt: "SIBLING_DOT_SESSION"}' | "$HOOK" prompt-submit >/dev/null || p2_die "foo.bar stage failed"
+  [[ -f "${PROMPT_DIR}/foo@bar.prompt" && -f "${PROMPT_DIR}/foo@baz.prompt" && -f "${PROMPT_DIR}/foo.bar.prompt" ]] \
+    || p2_die "collision test files missing"
+  jq -n '{session_id: "foo"}' | "$HOOK" session-end >/dev/null || p2_die "session-end for foo failed"
+  [[ ! -e "${PROMPT_DIR}/foo@bar.prompt" && ! -e "${PROMPT_DIR}/foo@baz.prompt" ]] \
+    || p2_die "session-end for foo did not purge all @-keyed turns"
+  [[ -f "${PROMPT_DIR}/foo.bar.prompt" && "$(cat "${PROMPT_DIR}/foo.bar.prompt")" == "SIBLING_DOT_SESSION" ]] \
+    || p2_die "session-end for foo deleted sibling dot-session foo.bar.prompt!"
+  [[ -f "${PROMPT_DIR}/foo.bar.turn" ]] || p2_die "session-end for foo deleted foo.bar.turn!"
+  rm -f "${PROMPT_DIR}/foo.bar.prompt" "${PROMPT_DIR}/foo.bar.turn"
+
+  # (j) Concurrent parallel prompt-submit lock stress test (flock path): zero lost counter updates.
+  local stress_sid="p2_lock_stress"
+  rm -f "${PROMPT_DIR}/${stress_sid}.prompt" "${PROMPT_DIR}/${stress_sid}.turn"
+  local -a pids=()
+  local i pid
+  for i in $(seq 1 12); do
+    (
+      jq -n --arg sid "$stress_sid" --arg p "stress_prompt_${i}" '{session_id: $sid, prompt: $p}' \
+        | "$HOOK" prompt-submit >/dev/null
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || p2_die "parallel prompt-submit worker ${pid} failed"
+  done
+  [[ "$(cat "${PROMPT_DIR}/${stress_sid}.turn")" == "12" ]] \
+    || p2_die "flock lock stress lost counter updates: got '$(cat "${PROMPT_DIR}/${stress_sid}.turn" 2>/dev/null || true)' != 12"
+  rm -f "${PROMPT_DIR}/${stress_sid}.prompt" "${PROMPT_DIR}/${stress_sid}.turn"
+
+  # (k) Portable mkdir fallback lock stress test (PATH without flock).
+  local noflock_bin="${TEST_TMP}/noflock_bin"
+  rm -rf "$noflock_bin"
+  mkdir -p "$noflock_bin"
+  local cmd_name cmd_path
+  for cmd_name in bash jq curl wc tr chmod mkdir rmdir mv rm mktemp cat grep sleep shred stat; do
+    if cmd_path="$(command -v "$cmd_name" 2>/dev/null)"; then
+      ln -sf "$cmd_path" "${noflock_bin}/${cmd_name}"
+    fi
+  done
+  local stress_fb_sid="p2_lock_mkdir"
+  local fb_dir="${TEST_TMP}/prompts_mkdir_fb"
+  rm -rf "$fb_dir"
+  pids=()
+  for i in $(seq 1 8); do
+    (
+      PATH="$noflock_bin" KARINOKAGI_PROMPT_DIR="$fb_dir" \
+        jq -n --arg sid "$stress_fb_sid" --arg p "fb_prompt_${i}" '{session_id: $sid, prompt: $p}' \
+        | PATH="$noflock_bin" KARINOKAGI_PROMPT_DIR="$fb_dir" "$HOOK" prompt-submit >/dev/null
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || p2_die "mkdir-fallback parallel worker ${pid} failed"
+  done
+  [[ "$(cat "${fb_dir}/${stress_fb_sid}.turn")" == "8" ]] \
+    || p2_die "mkdir-fallback lock stress lost counter updates: got '$(cat "${fb_dir}/${stress_fb_sid}.turn" 2>/dev/null || true)' != 8"
+  [[ ! -e "${fb_dir}/.karinokagi.lock.d" ]] || p2_die "mkdir-fallback left lock directory behind"
+  rm -rf "$fb_dir" "$noflock_bin"
+
+  # (l) Hermes Python plugin optional turn_id support (keyed + backward-compatible unkeyed).
+  local py_rc=0
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR" "$PROMPT_DIR" "$REQ_LOG" <<'PYEOF' || py_rc=$?
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import hermes_plugin
+
+prompt_dir = Path(sys.argv[2])
+req_log = Path(sys.argv[3])
+
+def last_body():
+    lines = [ln for ln in req_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    return json.loads(lines[-1])["body"]
+
+sid = "p2_hermes_tid"
+hermes_plugin.on_user_prompt(sid, "HERMES_T1", turn_id="ht1")
+hermes_plugin.on_user_prompt(sid, "HERMES_T2", turn_id="ht2")
+assert (prompt_dir / f"{sid}@ht1.prompt").is_file()
+assert (prompt_dir / f"{sid}@ht2.prompt").is_file()
+
+u1 = hermes_plugin.pre_tool_call(sid, "request_network_access", {"justification": "j1"}, turn_id="ht1")
+assert u1["_attestation_id"] == "0123456789abcdef0123456789abcdef"
+assert last_body()["user_prompt"] == "HERMES_T1"
+
+u2 = hermes_plugin.pre_tool_call(sid, "request_network_access", {"justification": "j2"}, turn_id="ht2")
+assert u2["_attestation_id"] == "0123456789abcdef0123456789abcdef"
+assert last_body()["user_prompt"] == "HERMES_T2"
+
+hermes_plugin.on_turn_end(sid, turn_id="ht1")
+assert not (prompt_dir / f"{sid}@ht1.prompt").exists()
+assert (prompt_dir / f"{sid}@ht2.prompt").is_file()
+
+hermes_plugin.on_session_end(sid)
+assert not (prompt_dir / f"{sid}@ht2.prompt").exists()
+PYEOF
+  (( py_rc == 0 )) || p2_die "Hermes plugin optional turn_id test failed"
+}
+
+# ---------------------------------------------------------------------------
+# Suite 15 — H4c: Stock OpenCode UserMessage part filtering & fail-closed
+# negative cases (REGRESSION).
+# ---------------------------------------------------------------------------
+p2_suite_opencode_stock_usermessage() {
+  p2_reset_server
+  local oc_dir="${TEST_TMP}/p2_opencode_stock"
+  rm -rf "$oc_dir"
+  mkdir -m 0700 "$oc_dir"
+
+  local node_rc=0
+  KARINOKAGI_PROMPT_DIR="$oc_dir" node --experimental-strip-types --input-type=module - "${SCRIPT_DIR}/opencode-plugin.ts" "$oc_dir" "$REQ_LOG" <<'JSEOF' || node_rc=$?
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [pluginPath, promptDir, reqLog] = process.argv.slice(2);
+const mod = await import(pathToFileURL(pluginPath).href);
+const plugin = await mod.KariNoKagiPlugin();
+
+const readLastReq = () => {
+  const lines = fs.readFileSync(reqLog, "utf8").trim().split("\n");
+  return JSON.parse(lines[lines.length - 1]);
+};
+
+// 1. Stock OpenCode role: "user" with mixed synthetic/ignored/file/human text parts
+//    and messageID -> stages ONLY human text parts joined by "\n" to <sid>@<messageID>.prompt,
+//    succeeds through tool.execute.before (unkeyed single-active AND keyed) and session.idle.
+await plugin["chat.message"](
+  { sessionID: "oc_stock_1", messageID: "msg_101" },
+  {
+    message: {
+      id: "msg_101",
+      sessionID: "oc_stock_1",
+      role: "user",
+      text: "MUST_NEVER_BE_CONSULTED",
+    },
+    parts: [
+      { type: "text", text: "SYNTHETIC_SYSTEM_HINT", synthetic: true },
+      { type: "text", text: "Human line one" },
+      { type: "text", text: "IGNORED_ATTACHMENT", ignored: true },
+      { type: "file", text: "FILE_PART_TEXT", url: "file:///tmp/a" },
+      { type: "text", text: "Human line two", synthetic: false, ignored: false },
+    ],
+  },
+);
+const staged1 = path.join(promptDir, "oc_stock_1@msg_101.prompt");
+assert.equal(fs.existsSync(staged1), true, "expected @-keyed staged prompt");
+assert.equal(fs.statSync(staged1).mode & 0o777, 0o600);
+assert.equal(fs.readFileSync(staged1, "utf8"), "Human line one\nHuman line two");
+
+// Unkeyed tool.execute.before (stock OpenCode has no messageID here) resolves single active turn.
+const out1 = { args: { justification: "stock opencode call" } };
+await plugin["tool.execute.before"](
+  { sessionID: "oc_stock_1", tool: "karinokagi_request_network_access" },
+  out1,
+);
+assert.equal(out1.args._attestation_id, "0123456789abcdef0123456789abcdef");
+assert.equal(readLastReq().body.user_prompt, "Human line one\nHuman line two");
+
+// session.idle removes the single remaining keyed turn.
+await plugin.event({ event: { type: "session.idle", properties: { sessionID: "oc_stock_1" } } });
+assert.equal(fs.existsSync(staged1), false, "session.idle did not remove staged prompt");
+
+// 2. Queued stock OpenCode messages (2 active messageIDs) -> unkeyed tool.execute.before
+//    fails closed (ambiguous), keyed succeeds, session.deleted purges all.
+await plugin["chat.message"](
+  { sessionID: "oc_queue", messageID: "m1" },
+  { message: { role: "user", sessionID: "oc_queue" }, parts: [{ type: "text", text: "First queued prompt" }] },
+);
+await plugin["chat.message"](
+  { sessionID: "oc_queue", messageID: "m2" },
+  { message: { role: "user", sessionID: "oc_queue" }, parts: [{ type: "text", text: "Second queued prompt" }] },
+);
+await assert.rejects(
+  () =>
+    plugin["tool.execute.before"](
+      { sessionID: "oc_queue", tool: "request_network_access" },
+      { args: {} },
+    ),
+  /ambiguous/,
+);
+const outQ = { args: { justification: "keyed m2" } };
+await plugin["tool.execute.before"](
+  { sessionID: "oc_queue", messageID: "m2", tool: "request_network_access" },
+  outQ,
+);
+assert.equal(readLastReq().body.user_prompt, "Second queued prompt");
+// Keyed session.idle with messageID removes only m1, leaving m2 intact.
+await plugin.event({ event: { type: "session.idle", properties: { sessionID: "oc_queue", messageID: "m1" } } });
+assert.equal(fs.existsSync(path.join(promptDir, "oc_queue@m1.prompt")), false);
+assert.equal(fs.existsSync(path.join(promptDir, "oc_queue@m2.prompt")), true);
+await plugin.event({ event: { type: "session.deleted", properties: { info: { id: "oc_queue" } } } });
+assert.equal(fs.existsSync(path.join(promptDir, "oc_queue@m1.prompt")), false);
+assert.equal(fs.existsSync(path.join(promptDir, "oc_queue@m2.prompt")), false);
+
+// 3. Negative: role: "assistant" MUST throw fail-closed and stage nothing.
+await assert.rejects(
+  () =>
+    plugin["chat.message"](
+      { sessionID: "oc_neg_asst", messageID: "ma1" },
+      { message: { role: "assistant", sessionID: "oc_neg_asst" }, parts: [{ type: "text", text: "Assistant text" }] },
+    ),
+  /karinokagi chat\.message/,
+);
+assert.equal(fs.existsSync(path.join(promptDir, "oc_neg_asst@ma1.prompt")), false);
+
+// 4. Negative: role: "user" with output.message.text + only synthetic/ignored/blank parts MUST throw.
+await assert.rejects(
+  () =>
+    plugin["chat.message"](
+      { sessionID: "oc_neg_synth", messageID: "ms1" },
+      {
+        message: { role: "user", sessionID: "oc_neg_synth", text: "LEGACY_MESSAGE_TEXT_MUST_IGNORE" },
+        parts: [
+          { type: "text", text: "synthetic only", synthetic: true },
+          { type: "text", text: "ignored only", ignored: true },
+          { type: "text", text: "   \n\t  " },
+        ],
+      },
+    ),
+  /karinokagi chat\.message/,
+);
+assert.equal(fs.existsSync(path.join(promptDir, "oc_neg_synth@ms1.prompt")), false);
+
+// 5. Negative: output.message.sessionID mismatch MUST throw fail-closed.
+await assert.rejects(
+  () =>
+    plugin["chat.message"](
+      { sessionID: "oc_sess_A", messageID: "mm1" },
+      {
+        message: { role: "user", sessionID: "oc_sess_B" },
+        parts: [{ type: "text", text: "Cross-session prompt" }],
+      },
+    ),
+  /sessionID mismatch/,
+);
+assert.equal(fs.existsSync(path.join(promptDir, "oc_sess_A@mm1.prompt")), false);
+
+// 6. Negative: non-string input.prompt / input.text MUST throw WITHOUT falling through to valid output.parts.
+await assert.rejects(
+  () =>
+    plugin["chat.message"](
+      { sessionID: "oc_neg_p", prompt: 123 },
+      {
+        message: { role: "user", sessionID: "oc_neg_p" },
+        parts: [{ type: "text", text: "Valid fallback must NOT be used" }],
+      },
+    ),
+  /input\.prompt must be a string/,
+);
+assert.equal(fs.existsSync(path.join(promptDir, "oc_neg_p.prompt")), false);
+
+await assert.rejects(
+  () =>
+    plugin["chat.message"](
+      { sessionID: "oc_neg_t", text: null },
+      {
+        message: { role: "user", sessionID: "oc_neg_t" },
+        parts: [{ type: "text", text: "Valid fallback must NOT be used" }],
+      },
+    ),
+  /input\.text must be a string/,
+);
+assert.equal(fs.existsSync(path.join(promptDir, "oc_neg_t.prompt")), false);
+
+// 7. Negative: non-string turn_id / messageID (123, false, {}, or empty turn_id + non-string messageID)
+//    MUST throw fail-closed in chat.message, tool.execute.before, AND session.idle.
+const countReqs = () => {
+  const txt = fs.readFileSync(reqLog, "utf8").trim();
+  return txt === "" ? 0 : txt.split("\n").length;
+};
+const badTurnPairs = [
+  { turn_id: 123 },
+  { turn_id: false },
+  { turn_id: {} },
+  { messageID: 123 },
+  { messageID: false },
+  { messageID: {} },
+  { turn_id: "", messageID: 123 },
+  { turn_id: "valid_t", messageID: {} },
+];
+
+// Stage a real prompt for oc_neg_tid so we prove tool.execute.before and session.idle
+// neither attest nor delete it when given non-string turn_id/messageID.
+await plugin["chat.message"](
+  { sessionID: "oc_neg_tid", messageID: "good_t" },
+  { message: { role: "user", sessionID: "oc_neg_tid" }, parts: [{ type: "text", text: "keep intact" }] },
+);
+const goodStaged = path.join(promptDir, "oc_neg_tid@good_t.prompt");
+assert.equal(fs.existsSync(goodStaged), true);
+
+const reqsBeforeBadTid = countReqs();
+for (const badFields of badTurnPairs) {
+  await assert.rejects(
+    () =>
+      plugin["chat.message"](
+        { sessionID: "oc_neg_tid_cm", ...badFields },
+        { message: { role: "user", sessionID: "oc_neg_tid_cm" }, parts: [{ type: "text", text: "must not stage" }] },
+      ),
+    /must be a string/,
+  );
+  assert.equal(fs.existsSync(path.join(promptDir, "oc_neg_tid_cm.prompt")), false);
+
+  const outBad = { args: { justification: "should fail closed" } };
+  await assert.rejects(
+    () =>
+      plugin["tool.execute.before"](
+        { sessionID: "oc_neg_tid", tool: "request_network_access", ...badFields },
+        outBad,
+      ),
+    /must be a string/,
+  );
+  assert.equal("_attestation_id" in outBad.args, false);
+
+  await assert.rejects(
+    () =>
+      plugin.event({
+        event: {
+          type: "session.idle",
+          properties: { sessionID: "oc_neg_tid", ...badFields },
+        },
+      }),
+    /must be a string/,
+  );
+  assert.equal(fs.existsSync(goodStaged), true, "non-string turn_id/messageID in session.idle deleted staged prompt");
+}
+assert.equal(countReqs(), reqsBeforeBadTid, "non-string turn_id/messageID triggered network calls");
+await plugin.event({ event: { type: "session.deleted", properties: { sessionID: "oc_neg_tid" } } });
+assert.equal(fs.existsSync(goodStaged), false);
+JSEOF
+  (( node_rc == 0 )) || p2_die "OpenCode stock UserMessage filtering test failed"
+  rm -rf "$oc_dir"
+}
+
 run_part2_suites() {
   printf '\n--- Part 2: PLAN Stage B §3.2 prompt-capture & per-turn correlation suites ---\n'
   p2_run_suite "exact-field capture per harness config" 0 "PLAN 3.2.1" p2_suite_exact_field_capture
@@ -565,12 +1089,14 @@ run_part2_suites() {
   p2_run_suite "same-turn concurrent requests keep same-turn association" 0 "PLAN 3.2.5" p2_suite_same_turn_concurrent
   p2_run_suite "malformed events fail closed across subcommands" 0 "PLAN 3.2.6" p2_suite_malformed_fail_closed
   p2_run_suite "empty prompt fails closed (not silently staged)" 0 "PLAN 3.2.6/3.1.5" p2_suite_empty_prompt_fail_closed
-  p2_run_suite "oversized prompt rejected at staging before any network call" 0 "PLAN 3.2.7" p2_suite_oversize_prompt
+  p2_run_suite "oversized prompt rejected at staging & pre-tool-use + zero MAX_ARG_STRLEN" 0 "PLAN 3.2.7/H4a" p2_suite_oversize_prompt
   p2_run_suite "symlink refusal on read/cleanup paths + staging hygiene" 0 "PLAN 3.2.8" p2_suite_symlink_race_extensions
   p2_run_suite "turn-end vs session-end scoping" 0 "PLAN 3.2.9" p2_suite_session_end_scope
   p2_run_suite "hook failure blocks the protected tool call (exit 2)" 0 "PLAN 3.2.11" p2_suite_hook_failure_blocks
   p2_run_suite "reserved-field rejection, alias normalization, raw-format correlation" 0 "PLAN 3.2.12" p2_suite_reserved_and_aliases
   p2_run_suite "missing staged prompt fails closed for all formats" 0 "PLAN 3.2.6/3.2.12" p2_suite_missing_prompt_fail_closed_all_formats
+  p2_run_suite "@-keyed per-turn isolation, portable locking & Hermes turn_id" 0 "H4b" p2_suite_keyed_turns_and_locking
+  p2_run_suite "stock OpenCode UserMessage part filtering & fail-closed negative cases" 0 "H4c" p2_suite_opencode_stock_usermessage
   printf '\nPart 2 summary: %d passed, %d expected-fail (not yet implemented), %d unexpected-pass\n' \
     "$P2_PASS" "$P2_EXPECTED_FAIL" "$P2_NOW_PASSING"
 }

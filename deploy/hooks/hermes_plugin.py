@@ -43,27 +43,35 @@ def _run_hook(subcommand: str, payload: dict[str, Any], *extra_args: str) -> str
     return proc.stdout
 
 
-def on_user_prompt(session_id: str, prompt: str) -> None:
+def on_user_prompt(
+    session_id: str, prompt: str, turn_id: str | None = None
+) -> None:
     """Stage the verified user prompt locally (0600, zero network requests)."""
-    _run_hook("prompt-submit", {"session_id": session_id, "prompt": prompt})
+    payload: dict[str, Any] = {"session_id": session_id, "prompt": prompt}
+    if turn_id is not None:
+        payload["turn_id"] = turn_id
+    _run_hook("prompt-submit", payload)
 
 
 def pre_tool_call(
-    session_id: str, tool_name: str, tool_input: dict[str, Any]
+    session_id: str,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    turn_id: str | None = None,
 ) -> dict[str, Any]:
     """Attest KariNoKagi MCP tool calls and inject _attestation_id; pass others through."""
     if not TOOL_REGEX.match(tool_name):
         return tool_input
 
-    raw = _run_hook(
-        "pre-tool-use",
-        {
-            "session_id": session_id,
-            "tool_name": tool_name,
-            "tool_input": tool_input,
-        },
-        "--format=raw",
-    )
+    payload: dict[str, Any] = {
+        "session_id": session_id,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+    }
+    if turn_id is not None:
+        payload["turn_id"] = turn_id
+
+    raw = _run_hook("pre-tool-use", payload, "--format=raw")
     try:
         parsed = json.loads(raw)
         updated = parsed["updated_input"]
@@ -78,9 +86,12 @@ def pre_tool_call(
     return updated
 
 
-def on_turn_end(session_id: str) -> None:
+def on_turn_end(session_id: str, turn_id: str | None = None) -> None:
     """Shred staged prompt and notify KariNoKagi of turn completion."""
-    _run_hook("turn-end", {"session_id": session_id})
+    payload: dict[str, Any] = {"session_id": session_id}
+    if turn_id is not None:
+        payload["turn_id"] = turn_id
+    _run_hook("turn-end", payload)
 
 
 def on_session_end(session_id: str) -> None:

@@ -79,7 +79,7 @@ flowchart TD
 | `internal/controller/` | Leader-elected `NARReconciler`, shared `LifecycleManager` revocation, periodic `Sweeper` (timeouts, expiry, GC, legacy-domain orphan sweep) | `NARReconciler`, `LifecycleManager`, `Sweeper`, `deleteChildPolicyOnce` |
 | `cmd/karinokagi/` | Active-Active HA `controller-runtime` `Manager` wiring, SIGTERM-safe SSE `:8080` shutdown, `:8082` `/readyz` (`httpReadyChecker` gating `:8080`), independent observer timeouts | `NewScheme`, `BuildManagerOptions`, `BuildHTTPMux`, `NewHTTPServer`, `WireManager`, `newDecisionObserver` |
 | `deploy/helm/` | OCI Helm chart on `bjw-s-labs/common` `5.5.2`, CRD, two isolated 2-tier ML-DSA-87 PKIs (webhook + peer chains, ADR 0013), webhook, VAP, least-privilege RBAC, offline schema composition | `Chart.yaml`, `values.yaml`, `values.karinokagi.schema.json`, `scripts/build-schema.sh`, `templates/*.yaml` |
-| `deploy/hooks/` | Shared fail-closed `karinokagi-hook.sh` + 6 harness integrations (Claude Code, Qwen Code, Codex, DeepSeek, Hermes, OpenCode) + 12-suite tests | `karinokagi-hook.sh`, `opencode-plugin.ts`, `hermes_plugin.py`, `test_hooks.sh` |
+| `deploy/hooks/` | Shared fail-closed `karinokagi-hook.sh` (portable locking, `@`-keyed per-turn isolation, staging + `pre-tool-use` size/content validation) + 6 harness integrations (Claude Code, Qwen Code, Codex, DeepSeek, Hermes, OpenCode) + 12 core & 15 part-2 suites | `karinokagi-hook.sh`, `opencode-plugin.ts`, `hermes_plugin.py`, `test_hooks.sh`, `test_hooks_part2.sh` |
 | `test/e2e/` | `//go:build e2e` 2-replica Active-Active harness + live `kind` Kubernetes cluster suite | `TestE2E_*`, `TestKindClusterE2E` |
 
 ---
@@ -156,13 +156,13 @@ sequenceDiagram
     participant RepA as KariNoKagi Replica A (:8080)
     participant K8s as kube-apiserver
 
-    Harness->>Hook: UserPromptSubmit (session_id, user_prompt)
-    Note over Hook: validate_session_id (no /, \, ..)<br/>umask 077, reject symlinks/dirs
-    Hook->>PodFS: Atomic write (mktemp + mv -f -T) <session_id>.prompt (0600)
+    Harness->>Hook: UserPromptSubmit (session_id, [turn_id], user_prompt)
+    Note over Hook: validate_session_id & optional validate_turn_id<br/>validate_prompt_file_content (<=64 KiB, non-blank)<br/>umask 077, reject symlinks/dirs, acquire .karinokagi.lock
+    Hook->>PodFS: Atomic write (mktemp + mv -f -T) <sid>.prompt or <sid>@<tid>.prompt (0600)
     Note over Hook,PodFS: ZERO network calls on prompt-submit!
 
-    Harness->>Hook: PreToolUse (tool_name, tool_input, session_id)
-    Note over Hook: Match 5 KariNoKagi tools only<br/>Fail-closed (exit 2) if tool_input pre-sets _attestation_id<br/>Read <session_id>.prompt ONLY for request_network_access
+    Harness->>Hook: PreToolUse (tool_name, tool_input, session_id, [turn_id])
+    Note over Hook: Match 5 KariNoKagi tools only; stdin-piped tool_input (zero MAX_ARG_STRLEN)<br/>Fail-closed (exit 2) if tool_input pre-sets _attestation_id<br/>Under lock: resolve exact keyed or single unambiguous prompt, re-validate size/content,<br/>read ONLY for request_network_access, release lock BEFORE HTTP
     Hook->>RepA: POST /api/v1/attest (Bearer projected JWT via /dev/fd/3)
     RepA->>K8s: TokenReview (audience=karinokagi.jjgadgets.tech)
     RepA->>K8s: Get Pod (cachedReader -> APIReader fallback)
@@ -173,7 +173,7 @@ sequenceDiagram
 ```
 
 Key implementation anchors:
-- `deploy/hooks/karinokagi-hook.sh`: passes Bearer JWT via `curl --config /dev/fd/3` (never `/proc/<pid>/cmdline`), exits `2` on any failure to block tool execution.
+- `deploy/hooks/karinokagi-hook.sh`: serializes prompt staging/reads/cleanup under `<prompt_dir>/.karinokagi.lock` (`flock` or portable `mkdir` fallback, always released before HTTP), supports `@`-keyed per-turn isolation (`<sid>@<tid>.prompt`), re-validates prompt size/content at `pre-tool-use`, pipes `tool_input` via stdin (zero `MAX_ARG_STRLEN`), passes Bearer JWT via `curl --config /dev/fd/3` (never `/proc/<pid>/cmdline`), and exits `2` on any failure to block tool execution.
 - `OutOfBandHookAttestor.ResolveDirectToken` (`internal/identity/attestor.go`): verifies Layer 2 (`IsAuthorizedSubject`) and Layer 3 (Pod UID, `PodRunning`, non-terminating, `enrolled=true`, `IsValidUUIDv4(podID)`), falling back from informer cache to direct `APIReader` on miss or UID mismatch.
 - `OutOfBandHookAttestor.HandleAttest`: enforces `415` JSON Content-Type, `413` body cap (`256 KiB`), `jsonstrict.ParseObject` (duplicate-free, case-exact keys, depth ≤ 64), rejects pre-set `_attestation_id` (`400`), rejects `user_prompt` on any tool other than `request_network_access` (`400`) and oversized `user_prompt` > `64 KiB` (`400`, static message — no prompt material reflected), stamps the server-derived `PromptTrust` on the record (`unverified` for a present prompt, `missing` otherwise — nothing in the current topology produces `verified`; see ADR 0016 §1.1 of the security model doc), and stores a 128-bit CSPRNG `attest.Record` in local RAM.
 
