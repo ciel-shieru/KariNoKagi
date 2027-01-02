@@ -49,7 +49,7 @@ flowchart TD
     HUM --> CFG & API
     NOTIF --> HUM & CFG & LOG & API
     CTRL --> PEER & POL & HUM & NOTIF & CFG & LOG & API
-    ADM --> CFG
+    ADM --> CFG & JSON
     CFG --> LOG
     ATT --> LOG
     ID --> JSON
@@ -65,9 +65,9 @@ flowchart TD
 | `api/v1alpha1/` | Namespaced `NetworkAccessRequest` CRD types, phases, termination reasons, `DeepCopy` | `NetworkAccessRequest`, `DestinationSpec.Type()`, `RequestPhase.IsTerminal()` |
 | `internal/logging/` | Structured JSON `slog`, reflection-proof closure `Secret`/`Redacted`, map/`http.Header` scrubbing | `Secret`, `Redacted`, `NewSecret`, `NewLogger`, `redactSensitiveAttr` |
 | `internal/config/` | Env-first (`caarlos0/env/v11`) + `pflag` loading, fail-closed `Validate()`, domain migration helpers, CIDR guardrails | `Config`, `DefaultConfig`, `Load`, `Validate`, `IsCIDRBlocked`, `EffectiveBlockedTargetNamespaces`, `AllDomainLabelKeys` |
-| `internal/admission/` | Layer 1/4 Pod mutator (`/mutate-pod`), strict JSON anti-smuggling, real K8s CEL VAP & Helm rendering tests | `PodMutator`, `NewHTTPHandler`, `decodeStrictJSONMap`, `validatePodSchemaKeys`, `pathsCollide` |
+| `internal/admission/` | Layer 1/4 Pod mutator (`/mutate-pod`), strict JSON anti-smuggling (`decodeStrictJSONMap` delegates to `internal/jsonstrict.ParseObject` with `PreserveNumbers: true`, ADR 0019), real K8s CEL VAP & Helm rendering tests | `PodMutator`, `NewHTTPHandler`, `decodeStrictJSONMap`, `validatePodSchemaKeys`, `pathsCollide` |
 | `internal/attest/` | RFC 8785 JCS canonicalizer (rejecting lone UTF-16 surrogates), 5-tool normalizer, single-use `MemoryStore` + `HashInspector`, RAM-only `PromptStore` (purge-then-fail capacity, `PromptTrust` records) | `NormalizeToolName`, `CanonicalizeAndHash`, `MemoryStore`, `HashInspector`, `PromptStore`, `ErrPromptStoreCapacity`, `PromptTrust` |
-| `internal/jsonstrict/` | Shared strict JSON front end: duplicate-free exact-byte keys, case-exact identity, depth/size/item bounds, invalid-UTF-8 and unpaired-surrogate rejection, static sentinel errors (never reflecting input) | `ParseObject`, `Limits`, `ErrDuplicateKey`, `ErrTrailingData`, `ErrDepthExceeded`, `ErrTooLarge`, `ErrInvalidUTF8`, `ErrUnpairedSurrogate`, `ErrMalformedJSON`, `ErrNotObject` |
+| `internal/jsonstrict/` | Shared strict JSON front end across all 5 untrusted boundaries (ADR 0019): duplicate-free exact-byte keys, case-exact identity, depth/size/item bounds, optional `PreserveNumbers: true` for admission JSONPatching, invalid-UTF-8 and unpaired-surrogate rejection, static sentinel errors (never reflecting input) | `Parse`, `ParseObject`, `Limits` (`PreserveNumbers`), `ErrDuplicateKey`, `ErrTrailingData`, `ErrDepthExceeded`, `ErrTooLarge`, `ErrInvalidUTF8`, `ErrUnpairedSurrogate`, `ErrMalformedJSON`, `ErrNotObject` |
 | `internal/peer/` | Headless `EndpointSlice` discovery (SSRF-filtered), CNSA 2.0 TLS 1.3 `CertReloader` (ML-DSA-87 default policy + explicit P-521-only relaxation), bounded peer `TokenReview` cache, `:8444` HTTPS server/client | `EndpointSliceDiscoverer`, `CertReloader`, `NewCertReloaderWithPolicy`, `cnsaPeerCurvePreferences`, `TokenAuthenticator`, `Server`, `Client` |
 | `internal/identity/` | Layer 2/3 caller verification (`TokenReview` + live Pod UID→`pod-id`), `POST /api/v1/attest` (strict jsonstrict envelope; stamps server-derived `PromptTrust`; `user_prompt` ≤ 64 KiB), 2-phase cross-replica `ResolveMCPCall` | `VerifiedCaller`, `Resolver`, `OutOfBandHookAttestor`, `PromptTrust` |
 | `internal/policy/` | Deterministic L3/L4 policy renderers (`kubernetes`, `cilium`, `kube-network-policies`), `k8s:` scoping, `hardenedNamespaceSelector`, 64-bit `PolicyName` | `Backend`, `NewBackend`, `PolicyName`, `ValidateLabelSelector`, `hardenedNamespaceSelector` |
@@ -130,7 +130,7 @@ sequenceDiagram
 
     User->>API: CREATE Pod (label karinokagi.jjgadgets.tech/enrolled=true)
     API->>MW: AdmissionReview v1 (only if NS has enabled=true & Pod has enrolled=true)
-    Note over MW: 1. NewHTTPHandler: POST, JSON, <=1MiB, strict AdmissionReview v1<br/>2. decodeStrictJSONMap + validatePodSchemaKeys (no dup/case-folded keys)<br/>3. checkVolumeAndMountCollisions (volumes, volumeMounts, volumeDevices)<br/>4. selectTargetContainers (split-trust containers/init-containers annotations)<br/>5. CSPRNG RFC 4122 UUIDv4 pod-id + projected SA token volume
+    Note over MW: 1. NewHTTPHandler: POST, JSON, <=3MiB (MaxAdmissionBodyBytes), strict AdmissionReview v1<br/>2. decodeStrictJSONMap (delegates to internal/jsonstrict.ParseObject, PreserveNumbers: true) + validatePodSchemaKeys (no dup/case-folded keys or lone surrogates)<br/>3. checkVolumeAndMountCollisions (volumes, volumeMounts, volumeDevices)<br/>4. selectTargetContainers (split-trust containers/init-containers annotations)<br/>5. CSPRNG RFC 4122 UUIDv4 pod-id + projected SA token volume
     MW-->>API: RFC 6902 JSONPatch (PatchResponseFromRaw) or Allowed=false
     API->>VAP: Evaluate 5 CEL rules (CREATE & UPDATE on pods, pods/status, pods/ephemeralcontainers)
     Note over VAP: Rule 1: enrolled=true requires NS enabled=true<br/>Rule 2: unenrolled pods MUST NOT carry pod-id<br/>Rule 3: enrolled=true MUST carry lowercase UUIDv4 pod-id<br/>Rule 4 & 5: enrolled & pod-id immutable on UPDATE (incl. subresources)
@@ -139,8 +139,8 @@ sequenceDiagram
 ```
 
 Key implementation anchors:
-- `admission.NewHTTPHandler` (`internal/admission/http.go`): enforces `POST`, JSON `Content-Type`, bounded body, exact `admission.k8s.io/v1` / `AdmissionReview`, `Cache-Control: no-store`.
-- `PodMutator.Handle` (`internal/admission/mutator.go`): unconditionally overwrites `<domain>/pod-id` with `generateUUIDv4()`, rejects any collision against volume name `karinokagi-token` or path `/var/run/secrets/karinokagi` (including ancestors/descendants/relative paths/control chars across `containers`, `initContainers`, and `ephemeralContainers` mounts & devices), enforces split-trust container selection (multi-container Pods MUST declare `<domain>/containers` annotation), and patches raw JSON directly so unknown fields and exact numbers survive.
+- `admission.NewHTTPHandler` (`internal/admission/http.go`): enforces `POST`, JSON `Content-Type`, bounded body (`<=3MiB`, `MaxAdmissionBodyBytes = 3 << 20`), exact `admission.k8s.io/v1` / `AdmissionReview`, `Cache-Control: no-store`.
+- `PodMutator.Handle` (`internal/admission/mutator.go`): delegates strict JSON parsing to `decodeStrictJSONMap` → `internal/jsonstrict.ParseObject` (`PreserveNumbers: true`, ADR 0019), unconditionally overwrites `<domain>/pod-id` with `generateUUIDv4()`, rejects any collision against volume name `karinokagi-token` or path `/var/run/secrets/karinokagi` (including ancestors/descendants/relative paths/control chars across `containers`, `initContainers`, and `ephemeralContainers` mounts & devices), enforces split-trust container selection (multi-container Pods MUST declare `<domain>/containers` annotation), and patches raw JSON directly so unknown fields and exact numbers survive.
 
 ---
 
@@ -175,7 +175,7 @@ sequenceDiagram
 Key implementation anchors:
 - `deploy/hooks/karinokagi-hook.sh`: serializes prompt staging/reads/cleanup under `<prompt_dir>/.karinokagi.lock` (`flock` or portable `mkdir` fallback, always released before HTTP), supports `@`-keyed per-turn isolation (`<sid>@<tid>.prompt`), re-validates prompt size/content at `pre-tool-use`, pipes `tool_input` via stdin (zero `MAX_ARG_STRLEN`), passes Bearer JWT via `curl --config /dev/fd/3` (never `/proc/<pid>/cmdline`), and exits `2` on any failure to block tool execution.
 - `OutOfBandHookAttestor.ResolveDirectToken` (`internal/identity/attestor.go`): verifies Layer 2 (`IsAuthorizedSubject`) and Layer 3 (Pod UID, `PodRunning`, non-terminating, `enrolled=true`, `IsValidUUIDv4(podID)`), falling back from informer cache to direct `APIReader` on miss or UID mismatch.
-- `OutOfBandHookAttestor.HandleAttest`: enforces `415` JSON Content-Type, `413` body cap (`256 KiB`), `jsonstrict.ParseObject` (duplicate-free, case-exact keys, depth ≤ 64), rejects pre-set `_attestation_id` (`400`), rejects `user_prompt` on any tool other than `request_network_access` (`400`) and oversized `user_prompt` > `64 KiB` (`400`, static message — no prompt material reflected), stamps the server-derived `PromptTrust` on the record (`unverified` for a present prompt, `missing` otherwise — nothing in the current topology produces `verified`; see ADR 0016 §1.1 of the security model doc), and stores a 128-bit CSPRNG `attest.Record` in local RAM.
+- `OutOfBandHookAttestor.HandleAttest`: enforces `415` JSON Content-Type, `413` body cap (`256 KiB`), `jsonstrict.ParseObject` (duplicate-free, case-exact keys, depth ≤ 64), rejects pre-set `_attestation_id` (`400`), rejects `user_prompt` on any tool other than `request_network_access` (`400`) and oversized `user_prompt` > `64 KiB` (`400`, static message — no prompt material reflected), stamps the server-derived `PromptTrust` on the record (`unverified` for a present prompt, `missing` otherwise — nothing in the current topology produces `verified`; see ADR 0016 and `SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md` §1.1), and stores a 128-bit CSPRNG `attest.Record` in local RAM.
 
 ---
 

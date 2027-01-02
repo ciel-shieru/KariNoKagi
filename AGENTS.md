@@ -11,16 +11,17 @@
 ├── AGENTS.md                       # You are here — non-negotiable rules, traps & doc index
 ├── README.md                       # User-facing overview, Helm OCI + cosign install guide
 ├── mise.toml                       # SOLE dev/CI/E2E toolchain manager & task runner
-├── go.mod / go.sum                 # Go 1.27.5 module (15 packages, 14 direct requires)
+├── go.mod / go.sum                 # Go 1.27.5 module (16 packages, 14 direct requires)
 ├── Dockerfile                      # Multi-arch digest-pinned distroless rootless (65532:65532)
 ├── api/v1alpha1/                   # NetworkAccessRequest (NAR) CRD Go types & DeepCopy
 ├── cmd/karinokagi/                 # Active-Active HA manager wiring, :8080/:8443/:8444 servers
 ├── internal/
-│   ├── admission/                  # /mutate-pod webhook, strict JSON anti-smuggling, VAP CEL tests
+│   ├── admission/                  # /mutate-pod webhook, strict JSON anti-smuggling (delegates to internal/jsonstrict), VAP CEL tests
 │   ├── attest/                     # RFC 8785 JCS canonicalizer, single-use MemoryStore, PromptStore
 │   ├── config/                     # Env-first + pflag config, domain helpers, CIDR/FQDN guardrails
 │   ├── controller/                 # Leader-elected NARReconciler, LifecycleManager, Sweeper
 │   ├── identity/                   # TokenReview Layer 2/3 verification, OutOfBandHookAttestor
+│   ├── jsonstrict/                 # Shared strict JSON parser across all 5 untrusted JSON boundaries (ADR 0019)
 │   ├── logging/                    # Structured JSON slog, closure-backed Secret/Redacted scrubbing
 │   ├── mcpserver/                  # Stateless Streamable-HTTP /mcp (5 tools) + /api/v1/lifecycle/*
 │   ├── peer/                       # EndpointSlice discovery, TLS 1.3 CertReloader, :8444 RAM mesh
@@ -40,9 +41,11 @@
 │   │   ├── scripts/build-schema.sh # Offline $ref resolver for Helm v4.3.3 GHSA-93vf-7wpc-3qjq
 │   │   └── templates/              # common.yaml, _helpers.tpl, cert-manager, mutatingwebhook, vap, rbac
 │   └── hooks/                      # Shared karinokagi-hook.sh + 6 harness configs + 12-suite test_hooks.sh + 15-suite test_hooks_part2.sh
-├── test/e2e/                       # //go:build e2e: 2-replica Active-Active harness + kind cluster E2E
+├── test/
+│   ├── e2e/                        # //go:build e2e: 2-replica Active-Active harness + kind cluster E2E
+│   └── llmeval/                    # //go:build llmeval: offline dataset integrity + opt-in pinned-model adversarial eval
 ├── .github/workflows/              # SHA-pinned build.yaml (build abstraction: binaries/image/chart), release.yaml (release: published → sign/attest/upload), ci.yaml (verify/test gate, reusable), e2e-kind.yaml (kind E2E) — see ADRs 0014–0015
-└── .agents/docs/                   # Deep agent docs, PLAN*.md, REVIEWER-*.md, and ADRs (0001–0018)
+└── .agents/docs/                   # Deep agent docs, PLAN*.md, REVIEWER-*.md, and ADRs (0001–0019)
 ```
 
 ---
@@ -51,7 +54,7 @@
 
 1. **Fail-Closed Across Every Trust Boundary:** Any ambiguity, parse error, missing header/claim, peer error, timeout, unrecognized phase, or backend mismatch MUST deny/reject. Never add an `allow` error fallback.
 2. **Zero Persistence or Logging of `user_prompt` or Credentials:**
-   - Verified `user_prompt` exists **only in RAM** (`attest.MemoryStore`, `attest.PromptStore`, in-flight `llm.ReviewInput`, and `GET /review/{ns}/{name}` HTML rendering). It MUST NEVER be stored in `NetworkAccessRequest` CRs, Kubernetes `Secret`s, ConfigMaps, disk (except local 0600 temp files in the agent pod shredded on turn/session end), external chat/webhook alerts, or logs.
+   - Captured `user_prompt` exists **only in RAM** (`attest.MemoryStore`, `attest.PromptStore`, in-flight `llm.ReviewInput`, and `GET /review/{ns}/{name}` HTML rendering). It MUST NEVER be stored in `NetworkAccessRequest` CRs, Kubernetes `Secret`s, ConfigMaps, disk (except local 0600 temp files in the agent pod shredded on turn/session end), external chat/webhook alerts, or logs.
    - Wrap all credentials in closure-backed `logging.Secret` (`internal/logging/logging.go`). Implement value-receiver `LogValue()`, `String()`, and `GoString()` redaction on any struct carrying prompts or tokens (`VerifiedCaller`, `AttestRequest`, `attest.Record`, `peer.PromptResponse`).
    - Return **static error strings** from LLM output parsing (`parseStrictDecision`) and scrub `*url.Error` / callback tokens (`sanitizeNotifyError`) so untrusted input or secrets never reflect into `slog`.
 3. **Go 1.27 Idiomatic, DRY, Idempotent Code:** Target `go 1.27.5` (`mise` `1.27.5`). Prefer stdlib (`log/slog`, `net/netip`, `http.ServeMux` method/path patterns, `slices`, `maps`, `math/rand/v2`, `html/template`, `crypto/subtle`). Never introduce unapproved dependencies; keep `go mod verify` and `go mod tidy -diff` spotless.
@@ -74,7 +77,7 @@
 
 - **NEVER put `0.0.0.0/0` or `::/0` in `DefaultBlockedCIDRs()`** (`internal/config/config.go`): `netip.Prefix.Overlaps()` will block 100% of public egress and CGNAT (`100.64.0.0/10`). Broad prefixes are already blocked by `MinIPv4PrefixLen=8` / `MinIPv6PrefixLen=16` plus overlap with RFC1918/loopback/link-local/multicast/ULA.
 - **NEVER define `type Secret string`**: Go's `fmt` package skips `String()`/`GoString()` on **unexported** struct fields and dumps raw `reflect.String` bytes under `%v`/`%+v`/`%#v`. Always use closure-backed `logging.Secret`.
-- **NEVER trust bare `encoding/json.Decoder` at security boundaries**: It silently accepts duplicate exact keys (last-wins) and case-folded struct field names (`"VolumeMounts"` → `VolumeMounts`, `"_ATTESTATION_ID"` → `_attestation_id`). Always pair with `decodeStrictJSONMap` (`internal/admission/strict_json.go`), `decodeStrictJSONObject` (`internal/mcpserver/strict_json.go`), or `parseStrictJSON` + `rejectUnpairedSurrogates` (`internal/attest/canonical.go`).
+- **NEVER trust bare `encoding/json.Decoder` at security boundaries**: It silently accepts duplicate exact keys (last-wins), case-folded struct field names (`"VolumeMounts"` → `VolumeMounts`, `"_ATTESTATION_ID"` → `_attestation_id`), and lone UTF-16 surrogates coerced to U+FFFD. Always parse via the shared `internal/jsonstrict` package (`Parse`/`ParseObject`, with `PreserveNumbers: true` for admission JSONPatching via `internal/admission/strict_json.go`) paired with exact-key allowlisting (`validatePodSchemaKeys`, `validateAllowedExactKeys`).
 - **NEVER identify NARs by bare `nar.Name` across namespaces**: `NetworkAccessRequest` is namespaced; always qualify `<namespace>/<name>` or use `nar.UID` (including in Matrix commands and orphan cleanup).
 - **NEVER share a short `http.Client.Timeout` with long-poll consumers**: 15s default RPC timeouts kill 30s Matrix `/sync` and Telegram `getUpdates` long-polls. Always use `cloneClientForLongPoll` (`Timeout: 0`, `CheckRedirect: noRedirectPolicy`) with per-request context deadlines.
 - **NEVER attach multiple `ownerReferences` assuming OR-semantics GC**: Kubernetes only GCs when **all** owners are deleted. Namespaced policies carry one controller `OwnerReference` to the NAR (`BlockOwnerDeletion: false`, omitted when `nar.UID == ""` during `DryRunAll`); Pod deletion cleanup is actively driven by `NARReconciler`'s Pod watch and `Sweeper`.
@@ -95,7 +98,7 @@
   - `NeedLeaderElection() == true` (leader only): `NARReconciler`, `Sweeper`, `notifier.Dispatcher.RunConsumers` (Discord WS, Telegram `getUpdates`, Matrix `/sync`).
 - **Race-Free Human Review Creation Ordering (`internal/mcpserver/server.go`):**
   1. `k8sClient.Create(nar)` with **empty** `Status.Phase` (obtains `nar.UID`, reconciler ignores empty phase until timeout).
-  2. `promptStore.Put(nar.UID, userPrompt, ReviewTimeout+1m)` (RAM-only, with `sync.Once` cleanup defer).
+  2. `promptStore.PutWithTrust(nar.UID, userPrompt, promptTrust, ReviewTimeout+1m)` (RAM-only, with `sync.Once` cleanup defer).
   3. `k8sClient.Status().Update(nar)` → `PhasePendingReview` (wakes leader reconciler only after prompt is in RAM).
 - **Callback Token Ordering (`internal/controller/reconciler.go`):** Generate 256-bit token → commit `Status.CallbackTokenHash` (SHA-256) to Kubernetes **BEFORE** calling `NotifyAll` → retry `NotifiedAt` status update on `Conflict` so benign RV conflicts never rotate the token or resend alerts.
 - **Cilium Label-Source Scoping & Data-Plane Namespace Defense (`internal/policy/`):** Always prefix Cilium selectors with `k8s:` (`labels.LabelSourceK8sKeyPrefix`), forbid `io.cilium.*`/`io.kubernetes.pod.*`/`:` keys in `ValidateLabelSelector`, pass `Spec.DeepCopy().Sanitize()`, and embed `NotIn` `EffectiveBlockedTargetNamespaces()` via `hardenedNamespaceSelector` across all 3 backends to close post-validation label-mutation TOCTOU gaps.
@@ -111,7 +114,7 @@
 | [`.agents/docs/ARCHITECTURE-AND-FLOWS.md`](./.agents/docs/ARCHITECTURE-AND-FLOWS.md) | Package dependency graph, Active-Active vs. Leader-Elected matrix, and 4 end-to-end Mermaid sequence flows (admission, hook attestation, MCP review/apply, lifecycle/revocation). **Open first when changing any runtime behavior or wiring.** |
 | [`.agents/docs/SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md`](./.agents/docs/SECURITY-MODEL-AND-DEFENSE-IN-DEPTH.md) | Trust boundaries, 8 threat actors, complete control→file→symbol→test defense-in-depth matrix, and `user_prompt`/secret lifecycle invariants. **Open before touching auth, admission, validation, policy, review, or logging.** |
 | [`.agents/docs/DEVELOPMENT-AND-TESTING-GUIDE.md`](./.agents/docs/DEVELOPMENT-AND-TESTING-GUIDE.md) | `mise` command cheat sheet, step-by-step extension recipes (config, backend, guardrail, MCP tool, notifier, Helm value/schema, hook), all 4 test tiers, and troubleshooting tips. **Open when adding features, editing Helm charts, or debugging tests.** |
-| [`.agents/docs/adr/README.md`](./.agents/docs/adr/README.md) | Index of all 18 Architecture Decision Records (`0001`–`0018`) explaining the **"why"** behind HA peer mesh, 4-layer admission, hook attestation, policy backends, dual review, reconciler lifecycle, Go 1.27/mise, stateless MCP, strict JSON, 2-tier ECDSA PKI, post-quantum split ML-DSA-87 PKI (ADR 0013), unified `build.yaml` build abstraction & GitHub-release-driven signing (ADR 0014), continuous dev-artifact pushes under build tags (ADR 0015), OCI Helm/offline schema, layered testing, prompt-provenance trust levels with fail-closed reviewer escalation (ADR 0016), hardened LLM reviewer wire contract, orthogonal `task_support`/`policy_risk` aggregation, closed `reason_code`, and agent-justification quarantine (ADR 0017), and explicit `PROMPT_TRUST_MIN_FOR_AUTO_ALLOW`, deterministic `REQUIRE_HUMAN_*` gates, invisible-Unicode defense, honest review-card provenance, and transport/posture-file/version-logging hardening (ADR 0018). **Open before questioning or altering an architectural decision, and add a new ADR for any new decision.** |
+| [`.agents/docs/adr/README.md`](./.agents/docs/adr/README.md) | Index of all 19 Architecture Decision Records (`0001`–`0019`) explaining the **"why"** behind HA peer mesh, 4-layer admission, hook attestation, policy backends, dual review, reconciler lifecycle, Go 1.27/mise, stateless MCP, strict JSON, 2-tier ECDSA PKI, post-quantum split ML-DSA-87 PKI (ADR 0013), unified `build.yaml` build abstraction & GitHub-release-driven signing (ADR 0014), continuous dev-artifact pushes under build tags (ADR 0015), OCI Helm/offline schema, layered testing, prompt-provenance trust levels with fail-closed reviewer escalation (ADR 0016), hardened LLM reviewer wire contract, orthogonal `task_support`/`policy_risk` aggregation, closed `reason_code`, and agent-justification quarantine (ADR 0017), explicit `PROMPT_TRUST_MIN_FOR_AUTO_ALLOW`, deterministic `REQUIRE_HUMAN_*` gates, invisible-Unicode defense, honest review-card provenance, and transport/posture-file/version-logging hardening (ADR 0018), and unifying all five untrusted JSON boundaries onto `internal/jsonstrict` with `PreserveNumbers: true` for Pod admission JSONPatching (ADR 0019). **Open before questioning or altering an architectural decision, and add a new ADR for any new decision.** |
 | [`.agents/docs/PLAN.md`](./.agents/docs/PLAN.md) | Original complete architecture & specification document (§§1–12) for KariNoKagi. **Open when checking original design rationale or spec details (note: Wave 4 replaced raw Kustomize manifests with `deploy/helm/`).** |
 | [`.agents/docs/PLAN-PQC-PKI-MIGRATION.md`](./.agents/docs/PLAN-PQC-PKI-MIGRATION.md) | Authoritative post-quantum PKI migration spec behind [ADR 0013](./.agents/docs/adr/0013-post-quantum-split-pki-mldsa87-baseline.md): two isolated 2-tier ML-DSA-87 PKIs (webhook `:8443` + peer `:8444`), Kubernetes 1.38+ / Go 1.27.5+ / cert-manager v1.22+ (`MLDSAPrivateKeys=true` on both components) baseline, K8s ≤ 1.37 webhook-only ECDSA P-521 override, cert-manager < v1.22 peer fallback (`PEER_TLS_REQUIRE_MLDASA87=false`), and the existing P-256 cluster upgrade path. **Open when changing `deploy/helm/templates/cert-manager.yaml`, `internal/peer/tls.go`, PQC TLS wiring, or the kind K8s 1.38 E2E workflow.** |
 | [`.agents/docs/PLAN-PROGRESS.md`](./.agents/docs/PLAN-PROGRESS.md) | Wave-by-wave (Waves 1–5) progress tracker, commit ledger, subsystem status, and verification gate results. **Update whenever a major wave or milestone lands.** |

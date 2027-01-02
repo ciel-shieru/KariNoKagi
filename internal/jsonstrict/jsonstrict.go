@@ -1,12 +1,13 @@
-// Package jsonstrict provides KariNoKagi's shared strict JSON parser for
-// untrusted-input trust boundaries (attestation envelopes, MCP tool arguments,
+// Package jsonstrict provides KariNoKagi's shared strict JSON parser for all
+// five untrusted-input trust boundaries (Pod admission webhooks
+// [AdmissionReview / Pod payloads], attestation envelopes, MCP tool arguments,
 // RFC 8785 JCS canonicalisation input, and Reviewer LLM decision output).
 //
 // It is a deliberate replacement for encoding/json.Decoder with
 // DisallowUnknownFields(), which silently accepts three smuggling vectors at
-// security boundaries (ADR 0009): duplicate exact keys (last-wins), case-folded
-// key variants, and lone UTF-16 surrogate escapes silently coerced to U+FFFD.
-// Parse additionally enforces:
+// security boundaries (ADR 0009, ADR 0019): duplicate exact keys (last-wins),
+// case-folded key variants, and lone UTF-16 surrogate escapes silently coerced
+// to U+FFFD. Parse additionally enforces:
 //
 //   - exactly one JSON value with zero trailing data (ErrTrailingData);
 //   - duplicate keys rejected at EVERY object level by decoded (post-escape)
@@ -25,9 +26,11 @@
 // Syntax validation is delegated to the standard library token scanner so
 // accepted/rejected syntax is identical to encoding/json across every
 // KariNoKagi boundary (no parser differentials); this package only layers the
-// strictness encoding/json lacks on top. Numbers decode to float64 with the
+// strictness encoding/json lacks on top. Numbers default to float64 with the
 // same non-finite rejection as the historical internal/attest parser, keeping
-// RFC 8785 JCS output byte-identical.
+// RFC 8785 JCS output byte-identical; callers that re-marshal parsed maps for
+// RFC 6902 JSONPatch diffs may set Limits.PreserveNumbers to receive verbatim
+// json.Number values while keeping finiteness validation intact.
 //
 // SECURITY: every error returned by this package is one of the exported
 // sentinel errors below with a fully static message. No untrusted key, value,
@@ -75,9 +78,9 @@ var (
 	ErrTooLarge = errors.New("JSON payload exceeds configured limits")
 )
 
-// Limits bounds a single Parse/ParseObject call. Every field <= 0 means that
-// dimension is unbounded; callers at security boundaries MUST set the bounds
-// appropriate to their ingress (fail-closed at the call site).
+// Limits bounds a single Parse/ParseObject call. Every numeric field <= 0
+// means that dimension is unbounded; callers at security boundaries MUST set
+// the bounds appropriate to their ingress (fail-closed at the call site).
 type Limits struct {
 	// MaxBytes caps len(raw). Exceeded => ErrTooLarge.
 	MaxBytes int64
@@ -92,15 +95,22 @@ type Limits struct {
 	// MaxItems caps the element count of any single JSON array. Exceeded =>
 	// ErrTooLarge.
 	MaxItems int
+	// PreserveNumbers keeps numeric values as verbatim json.Number instead of
+	// converting to float64. Numbers still undergo strict finiteness validation
+	// via strconv.ParseFloat (rejecting 1e999/NaN/Inf as ErrMalformedJSON), so
+	// callers re-marshaling maps for RFC 6902 JSONPatch diffs preserve exact
+	// int64 values > 2^53 and lexical decimals (e.g., 1.50). Default false
+	// continues returning float64.
+	PreserveNumbers bool
 }
 
 // Parse decodes raw as exactly one strict JSON value with no trailing data.
 // Duplicate object keys (by exact decoded key identity), invalid UTF-8, lone
 // surrogate escapes, malformed JSON, and configured limit violations are
 // rejected with the corresponding static sentinel error. Numbers decode to
-// float64; non-finite or unrepresentable numbers are rejected as
-// ErrMalformedJSON. Object keys preserve exact case; no case folding is
-// applied anywhere.
+// float64 (or verbatim json.Number when Limits.PreserveNumbers is true);
+// non-finite or unrepresentable numbers are rejected as ErrMalformedJSON.
+// Object keys preserve exact case; no case folding is applied anywhere.
 func Parse(raw []byte, lim Limits) (any, error) {
 	if lim.MaxBytes > 0 && int64(len(raw)) > lim.MaxBytes {
 		return nil, ErrTooLarge
@@ -219,6 +229,9 @@ func decodeFromToken(dec *json.Decoder, tok json.Token, depth int, lim Limits) (
 		f, err := strconv.ParseFloat(t.String(), 64)
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 			return nil, ErrMalformedJSON
+		}
+		if lim.PreserveNumbers {
+			return t, nil
 		}
 		return f, nil
 	case string:

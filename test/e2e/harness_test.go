@@ -785,6 +785,12 @@ func (m *e2eMockWebhook) WaitForAlert(t *testing.T, timeout time.Duration) notif
 	}
 }
 
+func (m *e2eMockWebhook) AlertCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.payloads)
+}
+
 func (m *e2eMockWebhook) AssertAllValidAndNoPrompt(t *testing.T, forbidden ...string) {
 	t.Helper()
 	m.mu.Lock()
@@ -1542,19 +1548,20 @@ func newE2ECluster(t *testing.T, opts e2eClusterOptions) *e2eCluster {
 		k8sClient.RegisterWatcher(watcher)
 
 		mcpSrv, err := mcpserver.NewServer(mcpserver.Dependencies{
-			Config:             cfg,
-			K8sClient:          k8sClient,
-			Resolver:           attestor,
-			Validator:          validator,
-			LLMReviewer:        llmReviewer,
-			PromptStore:        promptStore,
-			PromptCleaner:      peerCli,
-			Revoker:            lm,
-			Watcher:            watcher,
-			Logger:             logger,
-			Clock:              clock.Now,
-			PolicyApplyTimeout: 10 * time.Second,
-			ProgressInterval:   250 * time.Millisecond,
+			Config:                   cfg,
+			K8sClient:                k8sClient,
+			Resolver:                 attestor,
+			Validator:                validator,
+			LLMReviewer:              llmReviewer,
+			PromptStore:              promptStore,
+			PromptCleaner:            peerCli,
+			Revoker:                  lm,
+			Watcher:                  watcher,
+			HumanEscalationAvailable: cfg.HasHumanNotifier(),
+			Logger:                   logger,
+			Clock:                    clock.Now,
+			PolicyApplyTimeout:       10 * time.Second,
+			ProgressInterval:         250 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("%s mcpserver.NewServer: %v", name, err)
@@ -1631,6 +1638,9 @@ func newE2ECluster(t *testing.T, opts e2eClusterOptions) *e2eCluster {
 	dispatcher, err := notifier.NewDispatcherFromConfig(cfgA, repA.coordinator, nOpts...)
 	if err != nil {
 		t.Fatalf("NewDispatcherFromConfig: %v", err)
+	}
+	if dispatcher.HasProviders() != cfgA.HasHumanNotifier() {
+		t.Fatalf("dispatcher.HasProviders()=%v != cfgA.HasHumanNotifier()=%v", dispatcher.HasProviders(), cfgA.HasHumanNotifier())
 	}
 	c.dispatcher = dispatcher
 

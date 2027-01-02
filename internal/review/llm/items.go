@@ -150,6 +150,20 @@ func reasonCodeCategory(code ReasonCode) Action {
 	}
 }
 
+// isServerTrustEscalationCode reports whether code is one of the two
+// server-synthesized prompt-trust escalation codes emitted by Step (5) of
+// AggregateDecisionWithPolicy AND matches the caller's actual trust/policy
+// state. This keeps AggregateDecisionWithPolicy idempotent when mcpserver
+// re-aggregates an already-aggregated llm.Reviewer.Review decision while
+// parseStrictDecision still rejects these codes on the wire.
+func isServerTrustEscalationCode(code ReasonCode, trust, minTrustForAutoAllow attest.PromptTrust) bool {
+	return (code == ReasonCodePromptTrustInsufficient &&
+		trust == attest.PromptTrustUnverified &&
+		minTrustForAutoAllow == attest.PromptTrustVerified) ||
+		(code == ReasonCodeMissingPromptProvenance &&
+			trust == attest.PromptTrustMissing)
+}
+
 // StaticReasonForCode maps every defined ReasonCode to a concise, static,
 // non-sensitive operator-facing reason string safe to persist in Kubernetes
 // CRs, outbound notifications, and MCP tool results (ADR 0017, ADR 0018).
@@ -585,11 +599,13 @@ func AggregateDecisionWithPolicy(expected []ItemRef, parsed Decision, trust, min
 			// Fall through to Step (4); an ActionAllow code on ActionAskHuman
 			// becomes ActionAskHuman with ReasonCodeAmbiguousTaskOrEvidence.
 		default:
-			return Decision{
-				Action:        ActionDeny,
-				ReasonCode:    ReasonCodeInvalidDecision,
-				Justification: StaticReasonForCode(ReasonCodeInvalidDecision),
-				Items:         parsed.Items,
+			if !isServerTrustEscalationCode(parsed.ReasonCode, trust, minTrustForAutoAllow) {
+				return Decision{
+					Action:        ActionDeny,
+					ReasonCode:    ReasonCodeInvalidDecision,
+					Justification: StaticReasonForCode(ReasonCodeInvalidDecision),
+					Items:         parsed.Items,
+				}
 			}
 		}
 	case ActionAllow:
@@ -631,6 +647,9 @@ func AggregateDecisionWithPolicy(expected []ItemRef, parsed Decision, trust, min
 	if hasRawUncertain || parsed.Action == ActionAskHuman || askByCode {
 		code := ReasonCodeAmbiguousTaskOrEvidence
 		if reasonCodeCategory(parsed.ReasonCode) == ActionAskHuman {
+			code = parsed.ReasonCode
+		} else if !hasRawUncertain && parsed.Action == ActionAskHuman &&
+			isServerTrustEscalationCode(parsed.ReasonCode, trust, minTrustForAutoAllow) {
 			code = parsed.ReasonCode
 		}
 		just := StaticReasonForCode(code)

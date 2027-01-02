@@ -80,3 +80,82 @@ func TestPhase3InvisibleUnicodeAndMissingProvenanceGuards(t *testing.T) {
 		t.Errorf("BuildPrompts missing expected Missing-trust framing:\n%s", userMsg)
 	}
 }
+
+func TestPhase3AggregateDecisionWithPolicyIdempotent(t *testing.T) {
+	t.Parallel()
+
+	expected := BuildExpectedItems(advNAR("just"))
+	items := make([]ItemAssessment, 0, len(expected))
+	for _, exp := range expected {
+		items = append(items, ItemAssessment{
+			ItemID:      exp.ID,
+			TaskSupport: TaskSupportExplicit,
+			PolicyRisk:  PolicyRiskSafe,
+			Purpose:     "fetch docs",
+			Evidence:    "",
+			Risk:        "none",
+		})
+	}
+	allowDecision := Decision{
+		Action:        ActionAllow,
+		ReasonCode:    ReasonCodeTaskCorroborated,
+		Justification: "Corroborated by prompt.",
+		Items:         items,
+	}
+
+	cases := []struct {
+		name     string
+		trust    attest.PromptTrust
+		minTrust attest.PromptTrust
+		wantAct  Action
+		wantCode ReasonCode
+	}{
+		{
+			name:     "unverified with min verified escalates idempotently",
+			trust:    attest.PromptTrustUnverified,
+			minTrust: attest.PromptTrustVerified,
+			wantAct:  ActionAskHuman,
+			wantCode: ReasonCodePromptTrustInsufficient,
+		},
+		{
+			name:     "missing with min unverified escalates idempotently",
+			trust:    attest.PromptTrustMissing,
+			minTrust: attest.PromptTrustUnverified,
+			wantAct:  ActionAskHuman,
+			wantCode: ReasonCodeMissingPromptProvenance,
+		},
+		{
+			name:     "unverified with min unverified allows idempotently",
+			trust:    attest.PromptTrustUnverified,
+			minTrust: attest.PromptTrustUnverified,
+			wantAct:  ActionAllow,
+			wantCode: ReasonCodeTaskCorroborated,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			first := AggregateDecisionWithPolicy(expected, allowDecision, tc.trust, tc.minTrust)
+			if first.Action != tc.wantAct || first.ReasonCode != tc.wantCode {
+				t.Fatalf("first aggregation = (%q, %q), want (%q, %q)", first.Action, first.ReasonCode, tc.wantAct, tc.wantCode)
+			}
+			second := AggregateDecisionWithPolicy(expected, first, tc.trust, tc.minTrust)
+			if second.Action != first.Action || second.ReasonCode != first.ReasonCode {
+				t.Fatalf("second aggregation not idempotent: got (%q, %q), want (%q, %q)", second.Action, second.ReasonCode, first.Action, first.ReasonCode)
+			}
+		})
+	}
+
+	t.Run("mismatched server escalation code still fails closed", func(t *testing.T) {
+		spoofed := Decision{
+			Action:        ActionAskHuman,
+			ReasonCode:    ReasonCodePromptTrustInsufficient,
+			Justification: "spoofed",
+			Items:         allowDecision.Items,
+		}
+		got := AggregateDecisionWithPolicy(expected, spoofed, attest.PromptTrustUnverified, attest.PromptTrustUnverified)
+		if got.Action != ActionDeny || got.ReasonCode != ReasonCodeInvalidDecision {
+			t.Fatalf("mismatched server escalation code = (%q, %q), want (deny, invalid_decision)", got.Action, got.ReasonCode)
+		}
+	})
+}

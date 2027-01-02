@@ -8,6 +8,7 @@ package jsonstrict_test
 // reflect untrusted content.
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"strconv"
@@ -433,4 +434,56 @@ func TestParseUnlimitedZeroMeansNoBound(t *testing.T) {
 	if _, err := jsonstrict.Parse([]byte(raw), lim); err != nil {
 		t.Fatalf("unbounded limits rejected deep input: %v", err)
 	}
+}
+
+func TestParsePreserveNumbers(t *testing.T) {
+	t.Parallel()
+
+	raw := `{"i32":1000000000,"over53":9007199254740993,"max64":9223372036854775807,"oneZero":1.0,"pi":3.140,"negZero":-0}`
+
+	t.Run("PreserveNumbers true returns exact json.Number", func(t *testing.T) {
+		lim := jsonstrict.Limits{MaxDepth: 64, PreserveNumbers: true}
+		obj, err := jsonstrict.ParseObject([]byte(raw), lim)
+		if err != nil {
+			t.Fatalf("ParseObject(PreserveNumbers=true): %v", err)
+		}
+		want := map[string]string{
+			"i32":     "1000000000",
+			"over53":  "9007199254740993",
+			"max64":   "9223372036854775807",
+			"oneZero": "1.0",
+			"pi":      "3.140",
+			"negZero": "-0",
+		}
+		for k, wantLex := range want {
+			num, ok := obj[k].(json.Number)
+			if !ok {
+				t.Fatalf("key %q decoded as %T, want json.Number", k, obj[k])
+			}
+			if num.String() != wantLex {
+				t.Errorf("key %q = %q, want verbatim %q", k, num.String(), wantLex)
+			}
+		}
+	})
+
+	t.Run("PreserveNumbers true still rejects non-finite numbers", func(t *testing.T) {
+		lim := jsonstrict.Limits{MaxDepth: 64, PreserveNumbers: true}
+		for _, bad := range []string{`{"a":1e999}`, `{"a":-1e999}`, `1e999`, `-1e999`} {
+			if _, err := jsonstrict.Parse([]byte(bad), lim); !errors.Is(err, jsonstrict.ErrMalformedJSON) {
+				t.Errorf("Parse(%q, PreserveNumbers=true) err = %v, want ErrMalformedJSON", bad, err)
+			}
+		}
+	})
+
+	t.Run("PreserveNumbers false default returns float64", func(t *testing.T) {
+		obj, err := jsonstrict.ParseObject([]byte(raw), defaultLimits())
+		if err != nil {
+			t.Fatalf("ParseObject(default): %v", err)
+		}
+		for k, v := range obj {
+			if _, ok := v.(float64); !ok {
+				t.Errorf("default PreserveNumbers key %q decoded as %T, want float64", k, v)
+			}
+		}
+	})
 }
